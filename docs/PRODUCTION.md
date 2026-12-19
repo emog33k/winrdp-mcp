@@ -297,9 +297,9 @@ fine-tune with two CSV env vars that gate registration
 A skipped tool is **never registered with the MCP client**, so the model cannot see or call
 it (the underlying Python function stays importable internally). Whitespace around names is
 trimmed. If both are set, a tool must be in `ENABLED` **and** not in `DISABLED`. The `batch`
-meta-tool still requires each inner tool to be registered, but remember that inner
-destructive calls executed inside `batch` are not individually elicitation-gated when
-`WINRDP_CONFIRM_DESTRUCTIVE=1` — avoid batching destructive calls if you rely on that gate.
+meta-tool requires each inner tool to be registered and **rejects destructive tools
+outright** — a destructive operation must be called directly so client-side annotation
+gating and server-side `WINRDP_CONFIRM_DESTRUCTIVE=1` elicitation always apply.
 
 `WINRDP_PROFILE=dynamic` is the lowest-context surface; `full` advertises ~27k schema tokens,
 while `dynamic` starts at ~8k and grows only as needed (measure either with
@@ -360,7 +360,7 @@ confirmation prompt** rather than auto-running them. Allowlisting and annotation
 complementary: annotations ask the human before a dangerous call; the allowlist removes the
 call entirely. For clients that do not gate on annotations, `WINRDP_CONFIRM_DESTRUCTIVE=1`
 makes the server itself ask for confirmation via MCP elicitation before any destructive tool
-runs (the `batch` caveat above still applies).
+runs; `batch` refuses destructive inner calls entirely so it cannot bypass this gate.
 
 ---
 

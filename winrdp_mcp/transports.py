@@ -158,14 +158,18 @@ class Transport:
                          progress=None) -> None:
         """Upload secret material (e.g. an account password file).
 
-        Transports whose normal upload puts data on a remote command line (WinRM's chunked
-        fallback) override this to use a channel that doesn't. Everything else — SMB/SFTP,
-        local files, or an already-present fast channel — delegates to :meth:`upload`."""
-        self.upload(data, remote_path, timeout=timeout, progress=progress)
+        Concrete transports with a safe path (SFTP, local file I/O, WinRM WinRS env chunks)
+        override this. The base fails closed rather than delegating to the visible
+        command-line chunk loop, so a new transport cannot accidentally leak secrets.
+        """
+        raise TransportError(
+            "this transport does not implement a secret-safe upload_sensitive() path")
 
     def upload(self, data: bytes, remote_path: str, timeout: int = 300, progress=None) -> None:
-        """Default upload: stream base64 chunks through PowerShell (works everywhere).
+        """Default non-sensitive upload: stream base64 chunks through PowerShell.
 
+        Never use this for secrets — chunks appear in remote command lines. Secret material
+        must go through :meth:`upload_sensitive`, whose base implementation fails closed.
         ``progress`` (optional ``callable(done_bytes, total_bytes)``) is called as chunks are
         written, so a caller can surface upload percentage on the slow chunked path."""
         self.run_ps(
@@ -975,6 +979,11 @@ class SSHTransport(Transport):
             except Exception:  # noqa: BLE001
                 pass
 
+    def upload_sensitive(self, data: bytes, remote_path: str, timeout: int = 300,
+                         progress=None) -> None:
+        """SFTP carries bytes on the encrypted SSH channel, never in a remote command line."""
+        self.upload(data, remote_path, timeout=timeout, progress=progress)
+
     def download(self, remote_path: str, timeout: int = 300) -> bytes:
         with self._oplock:
             sftp = self._client.open_sftp()
@@ -1076,6 +1085,11 @@ class LocalTransport(Transport):
                 progress(len(data), len(data))
             except Exception:  # noqa: BLE001
                 pass
+
+    def upload_sensitive(self, data: bytes, remote_path: str, timeout: int = 300,
+                         progress=None) -> None:
+        """Local file I/O has no remote command line; same path as :meth:`upload`."""
+        self.upload(data, remote_path, timeout=timeout, progress=progress)
 
     def download(self, remote_path: str, timeout: int = 300) -> bytes:
         with open(remote_path, "rb") as f:

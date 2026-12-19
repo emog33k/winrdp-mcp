@@ -341,10 +341,11 @@ Every tool carries MCP safety annotations. Read-only tools (e.g. `list_hosts`, `
 Mutating-but-not-destructive tools (create/set/start, including the `batch` meta-tool) are
 neither. Tools that stay inside the target box also set `openWorldHint=False`; the rest are
 open-world. Keep destructive-action confirmation enabled in your client, or set
-`WINRDP_CONFIRM_DESTRUCTIVE=1` for server-side MCP elicitation confirmation. Note that
-destructive tools invoked *inside* `batch` are not individually elicitation-gated — do not
-batch them when you rely on that server-side prompt. `WINRDP_TOOL_TITLES=1` only restores
-cosmetic human titles in annotations; annotations themselves are always present.
+`WINRDP_CONFIRM_DESTRUCTIVE=1` for server-side MCP elicitation confirmation. The `batch`
+meta-tool **rejects destructive inner calls** — they must be called directly so both
+client-side annotation gating and the server elicitation middleware apply; `batch` also
+cannot nest itself. `WINRDP_TOOL_TITLES=1` only restores cosmetic human titles in
+annotations; annotations themselves are always present.
 
 ## 9. Hardening checklist
 

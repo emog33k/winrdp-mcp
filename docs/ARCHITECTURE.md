@@ -387,7 +387,7 @@ The wrapper also applies:
 - **`WINRDP_ENABLED_TOOLS`** (CSV) — if set, **only** these tools are registered.
 - **`WINRDP_DISABLED_TOOLS`** (CSV) — these tools are skipped.
 
-A tool skipped by the allowlist is not registered with FastMCP but the underlying function stays callable in-process. Annotations are only auto-attached when the caller didn't pass its own `annotations=`.
+A tool skipped by the allowlist is not registered with FastMCP but the underlying function stays callable in-process. Annotations are only auto-attached when the caller didn't pass its own `annotations=`. The `batch` meta-tool only invokes registered non-destructive tools and rejects any tool in `DESTRUCTIVE`, so it cannot bypass client annotations or the confirmation middleware.
 
 ---
 

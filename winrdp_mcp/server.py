@@ -383,9 +383,9 @@ def _register_batch_tool(mcp: FastMCP, registry: Optional[dict] = None) -> None:
         {"results": [{"index", "tool", "ok", "result"|"error"}], "count", "errors"}.
         `continue_on_error=False` stops at the first exception (or result with ok=false);
         `max_calls` caps the list (default 100) to keep one request bounded. The meta-tool
-        itself cannot be nested. Note: inner destructive tools are NOT individually
-        confirmation-gated here — do not put destructive calls into a batch when your
-        client relies on elicitation gating for them.
+        itself cannot be nested. Destructive tools are rejected inside batch — call them
+        directly so the client-side destructiveHint gate and the server's confirmation
+        middleware apply.
         """
         if not isinstance(calls, list) or not calls:
             return {"error": "calls must be a non-empty list of {tool, args} objects",
@@ -416,6 +416,16 @@ def _register_batch_tool(mcp: FastMCP, registry: Optional[dict] = None) -> None:
             if name == "batch" or not name or name not in registry:
                 results.append({"index": idx, "tool": name, "ok": False,
                                 "error": f"unknown tool {name!r}"})
+                errors += 1
+                if not continue_on_error:
+                    break
+                continue
+            if name in DESTRUCTIVE:
+                results.append({
+                    "index": idx, "tool": name, "ok": False,
+                    "error": (f"destructive tool {name!r} cannot run inside batch; "
+                              "call it directly so confirmation applies"),
+                })
                 errors += 1
                 if not continue_on_error:
                     break

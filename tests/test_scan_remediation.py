@@ -571,6 +571,12 @@ def _winrm_with_fake_proto():
     return t
 
 
+def test_base_transport_sensitive_upload_fails_closed():
+    t = Transport()
+    with pytest.raises(TransportError, match="secret-safe"):
+        t.upload_sensitive(b"secret", r"C:\secure\x.b64")
+
+
 def test_sensitive_upload_uses_env_not_command_line():
     t = _winrm_with_fake_proto()
     secret = b"Sup3rSecretPassword!"

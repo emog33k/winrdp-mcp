@@ -1353,7 +1353,7 @@ baseline_restore(name: str = "default", host: Optional[str] = None,
 ## Batch meta-tool
 
 #### `batch` — mutating
-Run multiple winrdp-mcp tool calls sequentially in a single MCP request — useful for clients that otherwise spawn a fresh MCP client per call. `calls` is a list of `{"tool": "<name>", "args": {...}}` (aliases `"name"`/`"arguments"`). Optional `host` fills in `args.host` for any inner tool that accepts a host and did not set one. Results: `{"results": [{"index", "tool", "ok", "result"|"error"}], "count", "errors"}`. `continue_on_error=False` stops at the first exception or `ok=false`; `max_calls` defaults to 100 (1..500). Nested `batch` is rejected. Inner destructive tools are NOT individually elicitation-gated by the server — do not batch destructive calls when your client relies on `WINRDP_CONFIRM_DESTRUCTIVE`.
+Run multiple winrdp-mcp tool calls sequentially in a single MCP request — useful for clients that otherwise spawn a fresh MCP client per call. `calls` is a list of `{"tool": "<name>", "args": {...}}` (aliases `"name"`/`"arguments"`). Optional `host` fills in `args.host` for any inner tool that accepts a host and did not set one. Results: `{"results": [{"index", "tool", "ok", "result"|"error"}], "count", "errors"}`. `continue_on_error=False` stops at the first exception or `ok=false`; `max_calls` defaults to 100 (1..500). Nested `batch` is rejected, and **destructive tools are always rejected inside `batch`** (call them directly so client `destructiveHint` gating and `WINRDP_CONFIRM_DESTRUCTIVE` elicitation apply).
 ```python
 batch(calls: list[dict], continue_on_error: bool = True,
       host: Optional[str] = None, max_calls: int = 100)

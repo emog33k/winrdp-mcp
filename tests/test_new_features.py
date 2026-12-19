@@ -427,13 +427,43 @@ def test_batch_tool_runs_calls_and_reports_errors():
                     {"tool": "list_hosts", "args": {}},
                     {"tool": "no_such_tool", "args": {}},
                     {"tool": "batch", "args": {"calls": []}},
+                    {"tool": "remove_host", "args": {"alias": "ghost"}},
                 ]})
                 return res.data
 
         data = asyncio.new_event_loop().run_until_complete(run())
-        assert data["count"] == 3 and data["errors"] == 2
+        assert data["count"] == 4 and data["errors"] == 3
         assert data["results"][0]["ok"] is True
         assert "unknown tool" in data["results"][1]["error"]
+        # Destructive tools must be called directly so destructiveHint/confirmation applies.
+        assert data["results"][3]["ok"] is False
+        assert "cannot run inside batch" in data["results"][3]["error"]
+    finally:
+        ctx.close()
+
+
+def test_batch_cannot_bypass_confirm_destructive(monkeypatch):
+    """With WINRDP_CONFIRM_DESTRUCTIVE=1, batch still refuses destructive inner tools."""
+    import asyncio
+
+    from winrdp_mcp.server import build_server
+
+    monkeypatch.setenv("WINRDP_CONFIRM_DESTRUCTIVE", "1")
+    monkeypatch.setenv("WINRDP_AUDIT_LOG", "0")
+    mcp, ctx = build_server()
+    try:
+        async def run():
+            from fastmcp import Client
+            async with Client(mcp) as c:
+                res = await c.call_tool("batch", {"calls": [
+                    {"tool": "remove_host", "args": {"alias": "ghost"}},
+                ]})
+                return res.data
+
+        data = asyncio.new_event_loop().run_until_complete(run())
+        assert data["count"] == 1 and data["errors"] == 1
+        assert data["results"][0]["ok"] is False
+        assert "cannot run inside batch" in data["results"][0]["error"]
     finally:
         ctx.close()
 
