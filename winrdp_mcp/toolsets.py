@@ -21,7 +21,7 @@ _log = log.get("toolsets")
 # tool list stays light; the heavier groups (files, admin, monitor, baseline, …) are
 # opt-in below.
 CORE = ["hosts", "provisioning", "system", "scripting", "ops", "waiters", "experiment",
-        "matrix"]
+        "matrix", "sessions"]
 
 # Optional groups the model can switch on by name. Values are tool-module short names.
 TOOLSETS: dict[str, list[str]] = {

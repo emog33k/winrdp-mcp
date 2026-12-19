@@ -17,6 +17,7 @@ from . import (
     rdp,
     scheduling,
     scripting,
+    sessions,
     software,
     system,
     tunnel,
@@ -26,7 +27,7 @@ from . import (
 
 MODULES = [hosts, provisioning, system, scripting, files, admin, rdp, software, network,
            windows, gui, waiters, scheduling, tunnel, ops, monitor, baseline, experiment,
-           matrix]
+           matrix, sessions]
 
 
 def _short(mod) -> str:
@@ -38,10 +39,10 @@ def _short(mod) -> str:
 PROFILES = {
     "full": None,  # everything
     "core": {"hosts", "provisioning", "system", "scripting", "files", "admin", "ops",
-             "waiters", "experiment", "matrix"},
+             "waiters", "experiment", "matrix", "sessions"},
     "admin": {"hosts", "provisioning", "system", "scripting", "files", "admin", "network",
               "windows", "software", "ops", "waiters", "scheduling", "tunnel", "experiment",
-              "matrix"},
+              "matrix", "sessions"},
     "rdp": {"hosts", "provisioning", "system", "files", "admin", "rdp", "gui", "ops"},
 }
 

@@ -64,7 +64,7 @@ READONLY = {
     "wait_for_window", "tail_file", "ocr_screen", "record_screen", "port_forward_list",
     "health_report", "whoami_priv", "failed_logons", "list_open_ports",
     "list_toolsets", "diagnose_host", "task_status", "defender_events",
-    "baseline_diff", "baseline_list", "cleanup_preview",
+    "baseline_diff", "baseline_list", "cleanup_preview", "session_list",
 }
 
 # Destructive tools: delete data, kill processes, cut access, or reboot. Clients should
@@ -78,6 +78,7 @@ DESTRUCTIVE = {
     "unpersist_service", "task_stop", "defender_exclusion_remove",
     "defender_quarantine_restore", "defender_history_clear",
     "baseline_restore", "defender_exclusions_set", "cleanup_apply", "run_experiment",
+    "session_close",
 }
 
 # Idempotent writers: converge the box to a desired state, so re-running with the same
@@ -108,7 +109,8 @@ CLOSED_WORLD = {
     "list_staged_tools", "list_windows", "task_status", "defender_events",
     "defender_exclusion_add", "defender_exclusions_set", "baseline_save",
     "baseline_diff", "baseline_list", "baseline_restore", "monitor_process",
-    "transport_reset", "cleanup_preview", "cleanup_apply",
+    "transport_reset", "cleanup_preview", "cleanup_apply", "session_list",
+    "session_open", "session_close", "session_run",
 }
 
 # Acronyms that should stay upper-cased in the human-readable display title.

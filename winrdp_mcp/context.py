@@ -370,6 +370,14 @@ class Context:
         return ps.parse_json(r.stdout)
 
     def close(self) -> None:
+        # Close persistent shell sessions first (they need the transport to stop remote
+        # workers / remove session dirs cleanly) before tearing down transports.
+        mgr = getattr(self, "_shell_sessions", None)
+        if mgr is not None:
+            try:
+                mgr.close_all()
+            except Exception:  # noqa: BLE001 — shutdown must proceed even if cleanup fails
+                pass
         with self._lock:
             for t in self._transports.values():
                 try:
