@@ -119,6 +119,58 @@ def agent(use_http: bool, bind: str, port: int, debug: bool) -> None:
         ctx.close()
 
 
+@cli.command("audit-tokens")
+@click.option("--provider", default="auto", type=click.Choice(["auto", "tiktoken", "approx"]),
+              help="Tokenizer: tiktoken if installed, else deterministic ~chars/4.")
+@click.option("--top", default=25, type=int, show_default=True,
+              help="Show the top N heaviest tools (0 = all).")
+@click.option("--profile", default=None,
+              help="Measure a tool profile (full|core|admin|rdp|dynamic) instead of env default.")
+@click.option("--output", type=click.Path(), default=None,
+              help="Write the full JSON report here.")
+@click.option("--baseline", type=click.Path(exists=True), default=None,
+              help="Compare against a previous --output JSON report.")
+@click.option("--threshold-percent", default=5.0, type=float, show_default=True)
+@click.option("--json", "as_json", is_flag=True, help="Print the full JSON report.")
+def audit_tokens_cmd(provider, top, profile, output, baseline, threshold_percent, as_json) -> None:
+    """Measure advertised MCP tool definitions (tokens for names/descriptions/schemas).
+
+    Shows which tools inflate the model's tool list before a single call is made. Save a
+    baseline JSON with --output, then re-run with --baseline to see the delta after edits.
+    """
+    from .token_audit import compare_reports, render_compare, render_report, tool_token_report
+
+    report = tool_token_report(profile=profile, provider=provider)
+    if output:
+        with open(output, "w", encoding="utf-8") as f:
+            json.dump(report, f, ensure_ascii=False, indent=2)
+    if as_json:
+        click.echo(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        click.echo(render_report(report, top=top))
+    if baseline:
+        with open(baseline, "r", encoding="utf-8") as f:
+            base = json.load(f)
+        cmp = compare_reports(base, report, threshold_percent=threshold_percent)
+        click.echo("\n" + render_compare(cmp))
+
+
+@cli.command("token-report")
+@click.option("--file", "path", default=None, type=click.Path(),
+              help="Metrics JSONL (default: WINRDP_TOOL_METRICS_FILE or data dir).")
+@click.option("--top", default=30, type=int, show_default=True)
+@click.option("--json", "as_json", is_flag=True)
+def token_report_cmd(path, top, as_json) -> None:
+    """Summarize runtime per-call token metrics (requires WINRDP_TOOL_METRICS=1)."""
+    from .token_audit import metrics_path, render_metrics, summarize_metrics
+
+    summary = summarize_metrics(path or metrics_path())
+    if as_json:
+        click.echo(json.dumps(summary, ensure_ascii=False, indent=2))
+    else:
+        click.echo(render_metrics(summary, top=top))
+
+
 @cli.command()
 def bootstrap() -> None:
     """Print the one-line command to enable WinRM on a box (paste into an RDP session)."""

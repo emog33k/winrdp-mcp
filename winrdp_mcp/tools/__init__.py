@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from . import (
     admin,
+    baseline,
     files,
     gui,
     hosts,
+    monitor,
     network,
     ops,
     provisioning,
@@ -21,7 +23,7 @@ from . import (
 )
 
 MODULES = [hosts, provisioning, system, scripting, files, admin, rdp, software, network,
-           windows, gui, waiters, scheduling, tunnel, ops]
+           windows, gui, waiters, scheduling, tunnel, ops, monitor, baseline]
 
 
 def _short(mod) -> str:

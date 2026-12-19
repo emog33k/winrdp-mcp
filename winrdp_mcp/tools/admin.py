@@ -104,13 +104,7 @@ def register(mcp, ctx) -> None:
 
     @mcp.tool
     def service_info(name: str, host: Optional[str] = None) -> dict:
-        """Everything about one service, including the NSSM registry Parameters.
-
-        `list_services` only shows name/display/status/start. This returns the executable
-        (`PathName`/`ImagePath`), run-as account, PID, dependencies, and — for services
-        installed by NSSM — `AppDirectory`, `AppParameters`, `AppEnvironment`, which
-        Win32_Service and Get-Service do not expose.
-        """
+        """Everything about one service: executable, run-as account, PID, dependencies, and for NSSM services AppDirectory, AppParameters, AppEnvironment."""
         V.obj_name(name, "name")
         body = (
             f"$n={ps.ps_string(name)};"
@@ -211,16 +205,7 @@ def register(mcp, ctx) -> None:
     def start_process(command: str, host: Optional[str] = None, elevated: bool = False,
                       as_user: bool = False, wait: bool = False, detach: bool = False,
                       session_id: Optional[int] = None) -> dict:
-        """Launch a program/command on a box. elevated=True for full token, as_user=True
-        to launch in the interactive RDP desktop session (session_id picks one on a
-        multi-session host).
-
-        detach=True launches it via a Scheduled Task so it SURVIVES the session close (a
-        normal launch dies with the WinRM Job Object) and gets loopback access — use this
-        for a background server. When wait=False the process's stdout/stderr are redirected
-        to log files (stdout_log/stderr_log) for diagnosis via tail_file. wait=True returns
-        the output directly.
-        """
+        """Launch a program/command on a box. elevated=True for full token; as_user=True for the interactive desktop session (session_id optional). detach=True uses a Scheduled Task so it survives session close and gets loopback access. wait=False redirects output to stdout_log/stderr_log; wait=True returns it directly."""
         if detach:
             return ctx.run_detached(f"& $env:ComSpec /c {ps.ps_string(command)}", host=host)
         if wait:

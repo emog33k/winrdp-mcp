@@ -10,7 +10,7 @@
 [![Platform: Windows](https://img.shields.io/badge/Target-Windows%2010%2F11%20%7C%20Server%202016--2025-0078D6.svg)](#)
 [![MCP: FastMCP](https://img.shields.io/badge/MCP-FastMCP-6E56CF.svg)](https://github.com/jlowin/fastmcp)
 
-You give it a host and admin credentials. It makes the box remotely manageable *by itself* — turning on WinRM, opening the Windows firewall, and fixing local-admin token filtering — regardless of the box's starting state or Windows version. Claude then gets **156 tools**: shell, files, registry, services, processes, scheduled tasks, users, firewall, event logs, software, networking, live RDP control, screenshots, GUI automation, real UAC elevation, one-call health/security reports, and on-demand tool staging — plus **6 guided workflows** (prompts) and **live host resources**. Linux/macOS hosts are administered over SSH (`run_sh`, `run_script(interpreter="sh")`).
+You give it a host and admin credentials. It makes the box remotely manageable *by itself* — turning on WinRM, opening the Windows firewall, and fixing local-admin token filtering — regardless of the box's starting state or Windows version. Claude then gets **169 tools**: shell, files, registry, services, processes, scheduled tasks, users, firewall, event logs, software, networking, live RDP control, screenshots, GUI automation, real UAC elevation, one-call health/security reports, on-demand tool staging, fast/HTTP/safe file transfer, behavior monitoring, state baselines, and Defender event/triage helpers — plus **6 guided workflows** (prompts) and **live host resources**. Linux/macOS hosts are administered over SSH (`run_sh`, `run_script(interpreter="sh")`).
 
 **Nothing is pre-installed on the target.** The controller reaches boxes over WinRM / SSH / SMB from wherever Claude Code runs, and manages one box or a whole fleet from a single server.
 
@@ -18,7 +18,7 @@ You give it a host and admin credentials. It makes the box remotely manageable *
 
 - **Zero-config provisioning.** `provision_host` climbs a ladder — WinRM → SSH → SMB/WMI cold-start → paste-once bootstrap — and makes a fresh, locked-down box manageable with no manual WinRM setup.
 - **Real UAC / elevation, not "please run as admin."** Over WinRM a local admin gets a high-integrity full token and elevated ops run directly; a filtered token falls back to a one-shot `SYSTEM` Scheduled Task. `as_user=True` runs inside the interactive RDP desktop.
-- **147 tools across 15 modules**, every one with `readOnlyHint` / `destructiveHint` safety annotations so MCP clients can gate destructive actions automatically. Narrow the surface to a focused set with a **tool profile** (`WINRDP_PROFILE=admin|rdp|core`).
+- **169 tools** (168 across 17 modules + a `batch` meta-tool), every one with `readOnlyHint` / `destructiveHint` safety annotations so MCP clients can gate destructive actions automatically. Narrow the surface with a **tool profile** (`WINRDP_PROFILE=admin|rdp|core|dynamic`) or the allow/deny lists, and measure context cost with `winrdp-mcp audit-tokens`.
 - **Guided workflows & live context.** 6 MCP **prompts** (`provision_and_harden`, `diagnose_box`, `fix_connection`, `security_audit`, `setup_dev_box`, `open_service_locally`) turn a whole operation into one click, and **resources** (`winrdp://hosts`, `winrdp://host/{alias}/info`) hand the model the inventory and a live box summary without spending a tool call.
 - **On-demand code execution.** `run_python` finds or installs Python, pip-installs deps, runs your code, and cleans up — same for Node, PowerShell, cmd, and batch. `stage_tool` pulls Sysinternals (or any URL/local file) onto the box mid-task.
 - **Native GUI automation.** Drive the interactive RDP desktop — keystrokes, mouse, and UI Automation (find/click/read controls by name) — plus live screenshots, with no on-box agent.
@@ -94,7 +94,7 @@ Or register from the CLI:
 claude mcp add winrdp -- winrdp-mcp serve
 ```
 
-Set `WINRDP_VAULT_KEY` to a strong passphrase — it encrypts stored credentials at rest (see [Configuration](#configuration)). Set `WINRDP_PROFILE` to `admin`, `rdp`, or `core` to expose a focused tool set instead of all 147.
+Set `WINRDP_VAULT_KEY` to a strong passphrase — it encrypts stored credentials at rest (see [Configuration](#configuration)). Set `WINRDP_PROFILE` to `dynamic`, `admin`, `rdp`, or `core` to expose a focused tool set instead of all 169.
 
 ### 3. The 30-second flow
 
@@ -114,7 +114,7 @@ If the box has only RDP open, `provision_host` returns a `bootstrap_oneliner` to
 
 ## Tool groups
 
-**147 tools** across fifteen modules. The full catalog — every signature, parameter, default, and safety class — is in **[docs/TOOLS.md](docs/TOOLS.md)**.
+**169 tools** (168 across seventeen modules plus the `batch` meta-tool). The full catalog — every signature, parameter, default, and safety class — is in **[docs/TOOLS.md](docs/TOOLS.md)**.
 
 | Group | Module | # | What it covers |
 |-------|--------|--:|----------------|
@@ -122,19 +122,21 @@ If the box has only RDP open, `provision_host` returns a `bootstrap_oneliner` to
 | **Provisioning / UAC / Tooling** | `provisioning.py` | 11 | `enable_winrm`, `enable_ssh`, `run_elevated`, `uac_get`/`uac_set`, `stage_tool`, `stage_script`, `list_staged_tools`, `cleanup_staged`, `deploy_ui_agent`, `rdp_bootstrap` |
 | **System** | `system.py` | 8 | `run_powershell`, `run_cmd`, `system_info`, `performance`, `event_log`, `screenshot`, `reboot`, `power_action` |
 | **Scripting** | `scripting.py` | 7 | `run_python`, `run_python_file`, `pip_install`, `run_script` (auto-interpreter, incl. sh/bash on Linux), `run_node`, `run_sh`, `ensure_runtime` |
-| **Files** | `files.py` | 21 | list/read/write/search/upload/download/delete, `make_dir`, copy/move, `file_hash`, zip/unzip, ACL, `download_file`, `tail_file`, `edit_file`, `sync_folder`, `transfer_between_hosts` |
+| **Files** | `files.py` | 23 | list/read/write/search/upload/download/delete, `write_encoded` (atomic decode+verify+execute), `make_dir`, copy/move, `file_hash`, zip/unzip, ACL, `download_file`/`fetch_url_to_file`, `tail_file`, `edit_file`, `sync_folder`, `transfer_between_hosts` — fast SMB/SFTP, HTTP-pull, env-chunked WinRM, safe encoded transfers |
 | **Admin** | `admin.py` | 27 | registry, services (`service_control`/`service_info`/`service_create`/`service_delete`), processes (`list_processes`/`process_details`), scheduled tasks, users/groups, firewall, clipboard, event-log write/clear |
 | **RDP** | `rdp.py` | 12 | `rdp_status`/`rdp_enable`/`rdp_disable`/`rdp_set_port`, sessions, disconnect/logoff, `rdp_connect_to_console` (tscon), `rdp_connection_file`, `rdp_open`, `install_rdp_wrapper`, `rdp_allow_multiple_sessions` |
 | **Software** | `software.py` | 4 | `install_software` (winget/choco/MSI/EXE-url), `uninstall_software`, `list_installed_software`, `ensure_package_manager` |
 | **Network** | `network.py` | 8 | `net_info`, `ping`, `port_check`, `net_connections`, `port_proxy_add`/`list`/`delete` (tunneling), `set_dns` |
-| **Windows** | `windows.py` | 16 | `cim_query` (any WQL), `windows_features`, `windows_update`, `hotfixes`, Defender (`status`/`realtime`/`exclusions`/`exclusion_add`/`exclusion_remove`/`quarantine`/`quarantine_restore`/`history_clear`/`scan`), `env_get`/`env_set`, `list_startup` |
-| **GUI** | `gui.py` | 15 | windows/keyboard/mouse (`send_keys`, `type_text`, `mouse_click`, `mouse_drag`), UI Automation (`ui_find`/`ui_invoke`/`ui_set_text`), `ocr_screen`, `find_and_click`, `wait_for_window`, `record_screen`, `gui_script` |
+| **Windows** | `windows.py` | 18 | `cim_query` (any WQL), `windows_features`, `windows_update`, `hotfixes`, Defender (`status`/`realtime`/`events`/`exclusions`/`exclusion_add`/`exclusions_set`/`exclusion_remove`/`quarantine`/`quarantine_restore`/`history_clear`/`scan`), `env_get`/`env_set`, `list_startup` |
+| **GUI** | `gui.py` | 17 | windows/keyboard/mouse (`send_keys`, `type_text`, `mouse_click`, `mouse_drag`), UI Automation (`ui_find`/`ui_invoke`/`ui_set_text`), `ocr_screen`, `find_and_click`, `wait_for_window`, `record_screen`, `gui_script`, `launch_as_user` (process/shell/explorer modes), `shell_execute` |
 | **Waiters** | `waiters.py` | 4 | `wait_for_port`, `wait_for_service`, `wait_for_process`, `wait_for_file` — block until a condition holds |
 | **Scheduling** | `scheduling.py` | 6 | `schedule_command`, `run_at_startup`, `persist_as_service` (NSSM auto-restart), `unpersist_service`, `task_status` (is a detached job alive / what did it exit with), `task_stop` |
 | **Tunnel** | `tunnel.py` | 3 | `port_forward`, `port_forward_stop`, `port_forward_list` — SSH local-forward a box's service to your machine |
 | **Ops** | `ops.py` | 5 | `health_report`, `apply_baseline`, `whoami_priv`, `failed_logons`, `list_open_ports` — one-call health & security reads |
+| **Monitor** | `monitor.py` | 2 | `run_and_monitor` / `monitor_process` — CIM-only process-tree, TCP/UDP connection, lifetime and file-change watch |
+| **Baselines** | `baseline.py` | 4 | `baseline_save` / `baseline_list` / `baseline_diff` / `baseline_restore` — state snapshots with file backups and diff/restore |
 
-Safety classification across all 156: **53 read-only**, **27 destructive**, **76 mutating**. Read-only tools are safe to auto-run; destructive tools carry `destructiveHint=True` so clients gate them behind confirmation.
+Safety classification across all 169: **56 read-only**, **29 destructive**, **84 mutating**. Read-only tools are safe to auto-run; destructive tools carry `destructiveHint=True` so clients gate them behind confirmation.
 
 ### Prompts & resources
 
@@ -157,16 +159,18 @@ Beyond tools, the server exposes MCP **prompts** (user-invoked, one-click operat
 
 | Profile | Tools | Includes |
 |---------|------:|----------|
-| `full` (default) | 147 | everything |
-| `dynamic` | 44 at start | lean core + `list_toolsets`/`enable_toolset`/`disable_toolset`; the model pulls in groups (rdp, gui, network, …) on demand |
-| `admin` | 120 | systems administration (no GUI/RDP-desktop, no bare tunnel) |
-| `rdp` | 106 | RDP + desktop/GUI focus |
-| `core` | 89 | the essential subset (hosts, provisioning, system, scripting, files, admin, ops, waiters) |
+| `full` (default) | 169 | everything |
+| `dynamic` | 48 at start | lean core + `list_toolsets`/`enable_toolset`/`disable_toolset`; the model pulls in groups (rdp, gui, network, monitor, baseline, …) on demand |
+| `admin` | 134 | systems administration (no GUI/RDP-desktop, no bare tunnel) |
+| `rdp` | 113 | RDP + desktop/GUI focus |
+| `core` | 95 | the essential subset (hosts, provisioning, system, scripting, files, admin, ops, waiters) |
 
 **`dynamic` is the recommended profile for large/long sessions**: it follows the 2026 MCP
-guidance on tool-list bloat. Only ~41 core tools load up front; the model calls
-`enable_toolset("rdp")` (etc.) to grow its tool list exactly when a task needs it, and
-`disable_toolset(...)` to shrink it again. Everything is still reachable — nothing is removed.
+guidance on tool-list bloat. Only 48 tools load up front (~8k schema tokens vs ~27k for
+`full`); the model calls `enable_toolset("rdp")` (etc.) to grow its tool list exactly when a
+task needs it, and `disable_toolset(...)` to shrink it again. Everything is still reachable —
+nothing is removed. `batch(calls=[...])` is also available in every profile to run several
+tool calls in one MCP request.
 
 ---
 
@@ -241,6 +245,59 @@ rdp_open                              # launch mstsc pre-authenticated (operator
 
 `rdp_connection_file` generates a `.rdp` and stores the password via `cmdkey` on the **operator** machine — it is never returned to the model or written into the `.rdp` file. `install_rdp_wrapper` enables concurrent sessions on client SKUs.
 
+### Fast, verified, and safe file transfer
+
+```text
+file_upload   local_path="sample.bin"  remote_path="C:\lab\sample.bin"  channel="http"
+write_encoded path="C:\lab\sample.exe"  content_base64="…"  encoding="gzip+xor"  execute=true
+sync_folder   local_path="C:\proj"  remote_path="C:\app"  exclude=["node_modules", ".git"]  dry_run=true
+```
+
+`file_upload` picks a fast channel automatically (SMB/SFTP/local), or uses a one-shot
+token-authenticated controller HTTP pull (`channel="http"`, Range resume + optional gzip) when
+SMB/SFTP are blocked, or gzip+resume chunked WinRM with WinRS env-var chunks. Every transfer is
+SHA-256 verified; sizes are guarded before bytes move (`max_mb`/`force`). `safe_transfer=True` /
+`write_encoded` encode bytes (`xor`/`base64`/`gzip`/`gzip+xor`) and atomically decode + verify +
+optionally execute on the box, so Defender RTP never sees the raw payload on the wire or in a
+temp path before materialization. `file_download` writes atomically and verifies SHA-256;
+`download_file`/`fetch_url_to_file` pull a URL server-side with redirects, `.part` resume, and
+size/hash verification.
+
+### Behavior monitoring & state baselines
+
+```text
+run_and_monitor   command="C:\lab\sample.exe"  duration=30  watch_paths=["C:\Users\Public"]
+monitor_process   name="sample.exe"  duration=10  include_udp=true
+baseline_save     name="clean"  paths=["C:\ProgramData"]
+baseline_diff     name="clean"
+baseline_restore  name="clean"  dry_run=true
+```
+
+`run_and_monitor`/`monitor_process` poll CIM on the box (no helper pollution) and return the
+process tree with command lines and lifetimes, owned TCP/UDP endpoints, and file changes under
+the watched roots. Baselines snapshot Defender exclusions, scheduled tasks, processes, files
+(with optional local backups), services, users, firewall rules, and startup entries; `diff`
+shows changes; `restore` can dry-run then re-add missing exclusions, delete added files/restore
+modified ones from backups, and unregister added tasks.
+
+### Output control & token auditing
+
+Every script runner supports server-side output caps and encoding normalization
+(`run_powershell`/`run_python`/`run_script` expose `max_output`/`plain_text`, `run_cmd` exposes
+`max_output`, and `truncated`/`stdout_bytes`/`stderr_bytes` report what was clipped). Measure
+what the server advertises to the model and what calls actually return:
+
+```bash
+winrdp-mcp audit-tokens --top 30                 # tokens per tool definition (name/desc/schema)
+winrdp-mcp audit-tokens --profile dynamic        # compare profiles
+winrdp-mcp audit-tokens --output baseline.json   # save; later: --baseline baseline.json
+WINRDP_TOOL_METRICS=1 winrdp-mcp serve           # opt-in per-call metrics (sizes only, no args)
+winrdp-mcp token-report                          # avg/p95/max output tokens, errors, duplicates
+```
+
+Tool definitions stay concise; annotation titles are omitted unless `WINRDP_TOOL_TITLES=1`;
+`WINRDP_PROFILE=dynamic` is the lowest-cost tool surface.
+
 ### On-demand tooling
 
 ```text
@@ -263,10 +320,25 @@ All configuration is via environment variables (set them in the `env` block of y
 | `WINRDP_VAULT_KEY` | Passphrase (or raw Fernet key) that encrypts stored passwords. A passphrase is SHA-256-derived into a key. If unset, a machine-local `vault.key` (owner-only) is generated. **Set it.** |
 | `WINRDP_HOME` | Override the data directory holding `inventory.json` and `vault.key` (default `%APPDATA%\winrdp-mcp`). |
 | `WINRDP_DEBUG` | `1`/`true`/`yes` → verbose DEBUG logging to **stderr** (equivalent to `--debug`). |
-| `WINRDP_PROFILE` | Tool profile to expose: `full` (default, 147), `admin` (120), `rdp` (106), or `core` (89). |
+| `WINRDP_PROFILE` | Tool profile to expose: `full` (default, 169), `dynamic` (48 + on-demand toolsets), `admin` (134), `rdp` (113), or `core` (95). |
 | `WINRDP_ENABLED_TOOLS` | CSV allowlist — if set, **only** these tools are registered. |
 | `WINRDP_DISABLED_TOOLS` | CSV blocklist — these tools are skipped (e.g. `reboot,file_delete`). |
 | `WINRDP_WINRM_OP_TIMEOUT` | WinRM per-operation timeout in seconds (default `180`; read timeout is derived as `+30`). |
+| `WINRDP_PLAIN_TEXT` | `1` makes script runners return stdout as a plain string by default (same as `plain_text=True`), avoiding nested JSON strings. |
+| `WINRDP_CONSOLE_ENCODING` | Default output encoding when auto-detection guesses wrong (e.g. `cp866`/`cp1251`). Per-host override: `add_host(console_encoding=...)`. |
+| `WINRDP_CONSOLE_ENCODING_FALLBACKS` | CSV of extra encodings tried after locale/OEM before the built-in fallbacks (`cp866,cp1251,cp1252`). |
+| `WINRDP_UPLOAD_ENV_CHUNK` | Base64 bytes per WinRS env-var chunk for chunked WinRM uploads (default `12000`, clamped 1024..28000). |
+| `WINRDP_HTTP_TRANSFER_BIND` | Bind address for the controller's one-shot HTTP upload server (default `0.0.0.0`). |
+| `WINRDP_HTTP_TRANSFER_PORT` | Fixed port for that HTTP server (default `0` = ephemeral). |
+| `WINRDP_HTTP_AUTO_MB` | File size (MB) above which `file_upload(channel="auto")` with no fast channel automatically tries HTTP first. |
+| `WINRDP_MONITOR_WATCH_PATHS` | Semicolon- or comma-separated default file roots watched by `run_and_monitor`/`monitor_process` (default `%ProgramData%,%TEMP%,%APPDATA%,%USERPROFILE%\Desktop`). |
+| `WINRDP_BASELINE_PATHS` | Semicolon- or comma-separated default file roots for the `files` baseline component when `paths` is omitted. |
+| `WINRDP_BASELINE_COMPONENTS` | Default CSV of baseline components (default `defender_exclusions,tasks,processes,files`). |
+| `WINRDP_TOOL_METRICS` | `1` enables per-call token/size metrics JSONL (no raw args/results); summarize with `winrdp-mcp token-report`. |
+| `WINRDP_TOOL_METRICS_FILE` | Override the metrics JSONL path (default `<data dir>/tool_metrics.jsonl`). |
+| `WINRDP_TOOL_TITLES` | `1` includes human titles in tool annotations (omitted by default to save ~6 tokens/tool). |
+| `WINRDP_CONFIRM_DESTRUCTIVE` | `1` asks for MCP elicitation confirmation before destructive tools run. |
+| `WINRDP_AUDIT_LOG` | `0` disables the per-call audit log (`audit.log` under the data dir). |
 
 Logging goes to **stderr only** — on the stdio transport, stdout is the MCP JSON-RPC channel. Known secrets are redacted from logs by exact match plus structural patterns.
 
@@ -296,7 +368,7 @@ Full threat model, credential-vault internals, log redaction, argument-injection
 | **[docs/SECURITY.md](docs/SECURITY.md)** | Threat model, trust boundary, credential handling, transport/MITM, the enable-WinRM script, argument-injection defense, hardening checklist. |
 | **[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)** | Symptom → cause → fix for the failure modes you actually hit (provision failures, connection drops, slow elevation, Python/Node install, SSH banner, 5986 certs, MCP registration). |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Internal map for contributors: transports → PowerShell marshaling → provisioning → elevation → context → vault → tooling → server assembly. |
-| **[docs/TOOLS.md](docs/TOOLS.md)** | The complete reference for all 147 tools — signatures, parameters, defaults, and safety class. |
+| **[docs/TOOLS.md](docs/TOOLS.md)** | The complete reference for all 169 tools — signatures, parameters, defaults, and safety class. |
 
 ---
 

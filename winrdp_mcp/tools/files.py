@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import binascii
+import gzip
 import hashlib
 import os
 import shlex
@@ -10,7 +12,7 @@ import tempfile
 import time
 from typing import Optional
 
-from .. import localscan, ps
+from .. import config, localscan, ps, transfer
 from ..config import REMOTE_TMP
 from ..localscan import MB
 from ..models import ExecResult
@@ -21,7 +23,7 @@ from . import _validate as V
 # Channels that move a file in one shot. Anything else is chunked base64 over WinRM
 # (~0.4 MB/s), where a "just upload it" of 50 MB is two minutes of silence — hence the
 # much tighter default size guard below.
-_FAST_CHANNELS = {"smb", "sftp", "local"}
+_FAST_CHANNELS = {"smb", "sftp", "local", "http"}
 _AUTO_LIMIT_MB = {True: 1024.0, False: 25.0}
 
 
@@ -59,6 +61,192 @@ def _too_big(what: str, total_bytes: int, channel: Optional[str], limit_mb: floa
     return out
 
 
+def _remote_sha256(t, remote_path: str) -> str:
+    """SHA-256 of a remote file as lowercase hex (empty string if it could not be read)."""
+    try:
+        if getattr(t, "is_posix", lambda: False)():
+            vr = t.run_sh(f"sha256sum {shlex.quote(remote_path)} | cut -d' ' -f1", timeout=60)
+        else:
+            vr = t.run_ps(
+                f"(Get-FileHash -LiteralPath {ps.ps_string(remote_path)} -Algorithm SHA256).Hash",
+                timeout=60, idempotent=True)
+    except Exception:  # noqa: BLE001 — caller reports the verification failure
+        return ""
+    return ((vr.stdout or "").strip().splitlines() or [""])[-1].strip().upper()
+
+
+def _json_ctx(ctx, body: str, host, *, as_user: bool = False,
+              session_id: Optional[int] = None, elevated: bool = False,
+              timeout: int = 120):
+    r = ctx.exec_ps(ps.wrap_json(body), host=host, elevated=elevated, as_user=as_user,
+                    session_id=session_id, timeout=timeout)
+    return ps.parse_json(r.stdout)
+
+
+def _execute_remote(ctx, host, path: str, *, args: str = "", cwd: str = "",
+                    wait: bool = True, elevated: bool = False, as_user: bool = False,
+                    session_id: Optional[int] = None, timeout: int = 300,
+                    hidden: bool = False) -> dict:
+    """Run a just-materialized file on the box (waiting captures stdout/stderr/rc)."""
+    if wait:
+        cmd = f"& {ps.ps_string(path)} {args}".strip()
+        r = ctx.exec_ps(cmd, host=host, elevated=elevated, as_user=as_user,
+                        session_id=session_id, timeout=timeout)
+        return {"waited": True, "stdout": r.stdout, "stderr": r.stderr,
+                "rc": r.rc, "exit_code": r.rc}
+    parts = [f"$p=Start-Process -FilePath {ps.ps_string(path)} -PassThru"]
+    if args:
+        parts.append(f" -ArgumentList {ps.ps_string(args)}")
+    if cwd:
+        parts.append(f" -WorkingDirectory {ps.ps_string(cwd)}")
+    if hidden:
+        parts.append(" -WindowStyle Hidden")
+    body = (";".join(parts) +
+            ";$result=@{launched=$true;pid=$p.Id;path=" + ps.ps_string(path) + "}")
+    out = _json_ctx(ctx, body, host, as_user=as_user, session_id=session_id,
+                    elevated=elevated, timeout=60)
+    out = dict(out) if isinstance(out, dict) else {"raw": out}
+    out.setdefault("waited", False)
+    return out
+
+
+def _decode_remote(ctx, host, encoded_path: str, dest_path: str, *, encoding: str,
+                   key: str, expected_sha256: str, cleanup_encoded: bool,
+                   timeout: int = 300) -> dict:
+    body = transfer.decode_ps_body(
+        encoded_path, dest_path, encoding=encoding, key=key,
+        expected_sha256=expected_sha256, cleanup_encoded=cleanup_encoded)
+    body += (";$result=@{path=" + ps.ps_string(dest_path) +
+             ";sha256=$__dec_sha;bytes=$__dec_bytes;encoding=" +
+             ps.ps_string(transfer.normalize_encoding(encoding)) + "}")
+    out = ctx.exec_json(body, host=host, timeout=timeout)
+    if isinstance(out, dict) and "error" in out and cleanup_encoded:
+        try:
+            t = ctx.transport_for(host)
+            if getattr(t, "is_posix", lambda: False)():
+                t.run_sh(f"rm -f {shlex.quote(encoded_path)}", timeout=30)
+            else:
+                t.run_ps(f"Remove-Item -LiteralPath {ps.ps_string(encoded_path)} -Force "
+                         "-ErrorAction SilentlyContinue", timeout=30)
+        except Exception:  # noqa: BLE001
+            pass
+    return out if isinstance(out, dict) else {"raw": out}
+
+
+def _http_upload(ctx, host, t, local_path: str, remote_path: str, data: bytes,
+                 sha: str, *, compress: bool = True, timeout: int = 900,
+                 resume: bool = True, http_bind: Optional[str] = None,
+                 http_port: Optional[int] = None, http_host: Optional[str] = None,
+                 allow_firewall: bool = False, progress=None) -> dict:
+    """Serve ``data`` on a one-shot controller HTTP endpoint and have the box pull it.
+
+    The box downloads with Range resume via .NET HttpWebRequest, verifies SHA-256 on-box,
+    then moves the file into place. Paths: server binds to ``http_bind`` (default
+    ``WINRDP_HTTP_TRANSFER_BIND`` or 0.0.0.0); URL advertises ``http_host`` or the operator
+    interface IP routed to the box.
+    """
+    if getattr(t, "is_posix", lambda: False)():
+        return {"ok": False, "channel": "http", "needs_confirmation": False,
+                "reason": "http transfer channel is Windows/PowerShell only; use SFTP on POSIX"}
+    gz_path: Optional[str] = None
+    source = local_path
+    gzip_encoded = False
+    if compress and data:
+        gz = gzip.compress(data)
+        if len(gz) < len(data):
+            fd, gz_path = tempfile.mkstemp(prefix="winrdp_http_", suffix=".gz")
+            os.close(fd)
+            with open(gz_path, "wb") as f:
+                f.write(gz)
+            source = gz_path
+            gzip_encoded = True
+    bind = http_bind if http_bind is not None else config.http_transfer_bind()
+    if not bind or bind.lower() == "auto":
+        bind = "0.0.0.0"
+    port = int(http_port) if http_port is not None else config.http_transfer_port()
+    try:
+        h = ctx.resolve(host)
+        target_host = getattr(h, "host", "") or ""
+    except Exception:  # noqa: BLE001
+        target_host = ""
+    if http_host:
+        adv = http_host
+    elif bind in ("127.0.0.1", "localhost", "::1"):
+        adv = "127.0.0.1"
+    elif target_host in ("", "localhost", "127.0.0.1", "::1"):
+        adv = "127.0.0.1"
+    else:
+        adv = transfer.local_ip_for(target_host)
+    rule: Optional[dict] = None
+    try:
+        started = time.time()
+        with transfer.TransferServer(source, bind=bind, port=port) as srv:
+            if allow_firewall and bind not in ("127.0.0.1", "localhost", "::1"):
+                rname = f"winrdp-mcp-xfer-{srv.port}"
+                rule = transfer.firewall_rule_add(
+                    srv.port, "" if target_host in ("", "localhost") else target_host, rname)
+            url = srv.url_for(adv)
+            body = transfer.http_pull_ps_body(
+                url, remote_path, expected_sha256=sha, gzip_encoded=gzip_encoded,
+                resume=resume, timeout=timeout)
+            body += (
+                ";$fi=Get-Item -LiteralPath $dp;"
+                "$result=@{path=$fi.FullName;bytes=$__http_bytes;sha256=$__http_sha;"
+                "status=$__http_status;final_url=$__http_final_url;resumed=$__http_resumed;"
+                "downloaded_bytes=$__http_downloaded_bytes}"
+            )
+            if progress is not None:
+                try:
+                    progress(0, len(data))
+                except Exception:  # noqa: BLE001
+                    pass
+            if getattr(t, "name", "") == "local":
+                r = t.run_ps(ps.wrap_json(body), timeout=max(int(timeout), 60) + 30)
+            else:
+                r = ctx.run_long(ps.wrap_json(body), host=host, timeout=timeout)
+            data_out = ps.parse_json(r.stdout)
+        secs = max(time.time() - started, 0.001)
+        if not isinstance(data_out, dict) or ("error" in data_out and "bytes" not in data_out):
+            err = (data_out or {}).get("error") if isinstance(data_out, dict) else data_out
+            return {"ok": False, "channel": "http", "remote_path": remote_path,
+                    "error": f"HTTP transfer failed: {err}"}
+        remote_sha = str(data_out.get("sha256") or "").upper()
+        if (remote_sha and remote_sha != sha.upper()) or int(data_out.get("bytes") or 0) != len(data):
+            return {"ok": False, "channel": "http", "remote_path": remote_path,
+                    "error": "HTTP upload verification failed: remote SHA-256/size mismatch",
+                    "sha256": sha, "remote_sha256": remote_sha or None}
+        if progress is not None:
+            try:
+                progress(len(data), len(data))
+            except Exception:  # noqa: BLE001
+                pass
+        out = {
+            "ok": True, "remote_path": remote_path, "bytes": len(data),
+            "channel": "http", "seconds": round(secs, 1),
+            "mbps": round(len(data) / MB / secs, 2), "sha256": sha, "verified": True,
+            "compressed": gzip_encoded,
+            "wire_bytes": (srv.total if gzip_encoded else len(data)),
+            "downloaded_bytes": data_out.get("downloaded_bytes"),
+            "resumed": bool(data_out.get("resumed")),
+            "http_status": data_out.get("status"),
+            "final_url": data_out.get("final_url"),
+        }
+        if rule:
+            out["firewall"] = rule
+        return out
+    except Exception as e:  # noqa: BLE001 — caller decides whether to fall back
+        return {"ok": False, "channel": "http", "remote_path": remote_path,
+                "error": f"HTTP transfer failed: {type(e).__name__}: {e}"}
+    finally:
+        if gz_path:
+            try:
+                os.remove(gz_path)
+            except OSError:
+                pass
+        if rule and rule.get("ok") and rule.get("name"):
+            transfer.firewall_rule_delete(rule["name"])
+
+
 def register(mcp, ctx) -> None:
     @mcp.tool
     def file_list(path: str, host: Optional[str] = None, limit: int = 1000) -> list:
@@ -89,13 +277,7 @@ def register(mcp, ctx) -> None:
     @mcp.tool
     def file_write(path: str, content: str, host: Optional[str] = None, append: bool = False,
                    binary: bool = False) -> dict:
-        """Write (or append) content to a file on a box.
-
-        binary=True treats `content` as base64 and writes the decoded bytes (for arbitrary
-        binary files); otherwise `content` is UTF-8 text. A non-append write streams the
-        bytes over the fast file channel (SMB/SFTP) when available — bypassing the WinRM
-        command channel entirely, with no size limit.
-        """
+        """Write (or append) a file on a box. binary=True treats content as base64 and writes raw bytes; otherwise content is UTF-8 text. Non-append writes use the SMB/SFTP fast channel when available."""
         t = ctx.transport_for(host)
         if binary:
             import base64 as _b64
@@ -131,71 +313,294 @@ def register(mcp, ctx) -> None:
     @mcp.tool
     def file_upload(local_path: str, remote_path: str, host: Optional[str] = None,
                     max_mb: Optional[float] = None, force: bool = False,
+                    channel: str = "auto", compress: bool = True,
+                    safe_transfer: bool = False, encoding: str = "xor", key: str = "",
+                    decode: bool = True, cleanup_encoded: bool = True,
+                    execute: bool = False, args: str = "", cwd: str = "",
+                    wait: bool = True, cleanup_decoded: bool = False,
+                    elevated: bool = False, as_user: bool = False,
+                    session_id: Optional[int] = None, timeout: int = 900,
+                    resume: bool = True, http_bind: Optional[str] = None,
+                    http_port: Optional[int] = None, http_host: Optional[str] = None,
+                    allow_firewall: bool = False,
                     mcp_ctx: Context | None = None) -> dict:
-        """Upload a file from the operator machine to a box.
-
-        Uses the fast SMB/SFTP channel when available (one shot); otherwise streams chunked
-        base64 over WinRM, which is ~50x slower — a 50 MB file is minutes.
-
-        Because of that, the size is checked BEFORE any bytes move: over the chunked
-        fallback anything above 25 MB is refused with the measured size and a time estimate
-        rather than blocking in silence; over a fast channel the ceiling is 1 GB. Override
-        with `max_mb` (`max_mb=0` disables the check) or `force=True`. For a big file it is
-        usually faster to pull it on the box directly with download_file(url).
-
-        Returns {ok, remote_path, bytes, channel, seconds, mbps} — `channel` tells you
-        which path it actually took, so a slow upload is explainable afterwards.
-        """
+        """Upload a local file to a box with SHA-256 verification. channel: auto|smb|sftp|local|http|chunked (http = one-shot token-auth controller pull with Range/gzip; http_bind/http_port/http_host/allow_firewall; WINRDP_HTTP_AUTO_MB auto-selects it). max_mb/force set the size guard. safe_transfer=True encodes (encoding xor|base64|gzip|gzip+xor; key hex), uploads opaque .enc, then atomically decodes+verifies when decode=True; execute/args/cwd/wait/cleanup_decoded run it (elevated/as_user/session_id). Returns bytes, channel, sha256, verified, plus channel/encoding/exec stats."""
+        V.enum(channel, {"auto", "smb", "sftp", "local", "http", "chunked"}, "channel")
         if not os.path.isfile(local_path):
             return {"ok": False, "error": f"not a file: {local_path}"}
         total = os.path.getsize(local_path)
         t = ctx.transport_for(host)
-        channel = t.file_channel()
-        limit_mb = _size_limit_mb(channel, max_mb)
+        fast_kind = t.file_channel()
+        if channel in ("smb", "sftp", "local") and fast_kind != channel:
+            return {"ok": False, "error": (f"channel '{channel}' is not available for this host "
+                                           f"(detected: {fast_kind or 'chunked WinRM fallback'})")}
+        if channel == "http":
+            limit_channel = "http"
+        elif channel == "chunked":
+            limit_channel = None
+        else:
+            limit_channel = fast_kind
+        limit_mb = _size_limit_mb(limit_channel, max_mb)
         if limit_mb > 0 and total > limit_mb * MB and not force:
             return _too_big(
-                os.path.basename(local_path), total, channel, limit_mb,
-                "raise max_mb=<N>, pass force=True, or (for a large download) call "
-                "download_file(url, dest) so the box fetches it itself",
+                os.path.basename(local_path), total, limit_channel, limit_mb,
+                "raise max_mb=<N>, pass force=True, use channel='http' for large files over "
+                "a slow link, or call download_file(url, dest) so the box fetches it itself",
                 {"local_path": local_path},
             )
 
         p = Progress(mcp_ctx, total)
-        p.report(0, f"uploading {os.path.basename(local_path)} ({total / MB:.1f} MB via {channel or 'chunked'})")
+        p.report(0, f"uploading {os.path.basename(local_path)} ({total / MB:.1f} MB via "
+                    f"{channel if channel != 'auto' else (fast_kind or 'chunked')})")
         with open(local_path, "rb") as f:
             data = f.read()
         sha = hashlib.sha256(data).hexdigest()
         started = time.time()
-        t.upload(data, remote_path,
-                 progress=lambda done, tot: p.report(done, f"uploaded {done}/{tot} bytes", total=tot))
+
+        if safe_transfer:
+            if decode and getattr(t, "is_posix", lambda: False)():
+                return {"ok": False, "error": "safe_transfer decode/execute is Windows/PowerShell "
+                                              "only; use decode=False on POSIX"}
+            enc_bytes, meta = transfer.encode_payload(data, encoding, key)
+            target = remote_path + ".enc" if decode else remote_path
+            try:
+                if channel == "http":
+                    fd, enc_path = tempfile.mkstemp(prefix="winrdp_enc_", suffix=".bin")
+                    os.close(fd)
+                    try:
+                        with open(enc_path, "wb") as f:
+                            f.write(enc_bytes)
+                        up = _http_upload(ctx, host, t, enc_path, target, enc_bytes,
+                                          hashlib.sha256(enc_bytes).hexdigest(),
+                                          compress=False, timeout=timeout, resume=resume,
+                                          http_bind=http_bind, http_port=http_port,
+                                          http_host=http_host, allow_firewall=allow_firewall)
+                    finally:
+                        try:
+                            os.remove(enc_path)
+                        except OSError:
+                            pass
+                else:
+                    def up_progress(done, tot):
+                        p.report(int(done / max(tot, 1) * total),
+                                 f"uploading encoded {done}/{tot} bytes", total=total)
+                    if channel == "chunked":
+                        t.upload_chunked(enc_bytes, target, timeout=timeout, progress=up_progress)
+                    else:
+                        t.upload(enc_bytes, target, timeout=timeout, progress=up_progress)
+                    up = {"ok": True, "channel": fast_kind if channel == "auto" else channel}
+            except Exception as e:  # noqa: BLE001
+                return {"ok": False, "error": f"safe_transfer upload failed: {type(e).__name__}: {e}",
+                        "local_path": local_path}
+            if isinstance(up, dict) and not up.get("ok"):
+                return up
+            secs = max(time.time() - started, 0.001)
+            if not decode:
+                p.report(total, "encoded upload complete")
+                return {"ok": True, "remote_path": target, "bytes": total,
+                        "encoded_bytes": len(enc_bytes), "safe_transfer": True,
+                        "decoded": False, "encoding": meta["encoding"], "key": meta["key"],
+                        "sha256": meta["sha256"], "channel": up.get("channel") or "chunked",
+                        "seconds": round(secs, 1),
+                        "mbps": round(total / MB / secs, 2),
+                        "note": "encoded file written; decode on the box with the returned "
+                                "encoding/key or write_encoded"}
+            dec = _decode_remote(ctx, host, target, remote_path, encoding=meta["encoding"],
+                                 key=meta["key"], expected_sha256=meta["sha256"],
+                                 cleanup_encoded=cleanup_encoded, timeout=timeout)
+            if not isinstance(dec, dict) or "error" in dec:
+                return {"ok": False, "error": (dec or {}).get("error", "decode failed")
+                        if isinstance(dec, dict) else "decode failed", "decoded": False}
+            p.report(total, "safe upload complete")
+            out = {"ok": True, "remote_path": remote_path, "bytes": total,
+                   "encoded_bytes": len(enc_bytes), "safe_transfer": True, "decoded": True,
+                   "encoding": meta["encoding"], "key": meta["key"],
+                   "sha256": meta["sha256"], "verified": True,
+                   "channel": up.get("channel") or "chunked",
+                   "seconds": round(secs, 1),
+                   "mbps": round(total / MB / secs, 2)}
+            if execute:
+                ex = _execute_remote(ctx, host, remote_path, args=args, cwd=cwd, wait=wait,
+                                     elevated=elevated, as_user=as_user, session_id=session_id,
+                                     timeout=timeout)
+                out["exec"] = ex
+                if cleanup_decoded and wait:
+                    try:
+                        t.run_ps(f"Remove-Item -LiteralPath {ps.ps_string(remote_path)} -Force "
+                                 "-ErrorAction SilentlyContinue", timeout=30)
+                        out["decoded_cleaned"] = True
+                    except Exception:  # noqa: BLE001
+                        out["decoded_cleaned"] = False
+            return out
+
+        # ---- normal (raw) upload -------------------------------------------------
+        actual_channel = fast_kind
+        if channel == "http":
+            up = _http_upload(ctx, host, t, local_path, remote_path, data, sha,
+                              compress=compress, timeout=timeout, resume=resume,
+                              http_bind=http_bind, http_port=http_port,
+                              http_host=http_host, allow_firewall=allow_firewall,
+                              progress=lambda done, tot: p.report(
+                                  0 if done == 0 else total,
+                                  f"HTTP transfer {done}/{tot} bytes", total=total))
+            if isinstance(up, dict) and up.get("ok"):
+                p.report(total, "upload complete")
+                return up
+            return up if isinstance(up, dict) else {"ok": False, "error": "HTTP transfer failed"}
+        auto_http_mb = config.env_float("WINRDP_HTTP_AUTO_MB", 0.0)
+        if (channel == "auto" and fast_kind is None and auto_http_mb > 0
+                and total >= auto_http_mb * MB):
+            up = _http_upload(ctx, host, t, local_path, remote_path, data, sha,
+                              compress=compress, timeout=timeout, resume=resume,
+                              http_bind=http_bind, http_port=http_port,
+                              http_host=http_host, allow_firewall=allow_firewall)
+            if isinstance(up, dict) and up.get("ok"):
+                p.report(total, "upload complete")
+                return up
+        if channel == "chunked":
+            t.upload_chunked(
+                data, remote_path, timeout=timeout,
+                progress=lambda done, tot: p.report(done, f"uploaded {done}/{tot} bytes", total=tot))
+            actual_channel = None
+        else:
+            t.upload(
+                data, remote_path, timeout=timeout,
+                progress=lambda done, tot: p.report(done, f"uploaded {done}/{tot} bytes", total=tot))
         secs = max(time.time() - started, 0.001)
         # Read the file back on the box: a one-shot channel can lie (a truncated SMB/SFTP
         # write) and Defender can quarantine the file right after it lands. "ok" must mean
         # the bytes are there.
-        vr = (t.run_sh(f"sha256sum {shlex.quote(remote_path)} | cut -d' ' -f1", timeout=60)
-              if getattr(t, "is_posix", lambda: False)()
-              else t.run_ps(
-                  f"(Get-FileHash -LiteralPath {ps.ps_string(remote_path)} -Algorithm SHA256).Hash",
-                  timeout=60, idempotent=True))
-        remote_sha = (vr.stdout or "").strip().upper()
+        remote_sha = _remote_sha256(t, remote_path)
         if remote_sha != sha.upper():
             return {"ok": False, "remote_path": remote_path, "bytes": total,
-                    "channel": channel or "chunked", "sha256": sha,
+                    "channel": actual_channel or "chunked", "sha256": sha,
                     "remote_sha256": remote_sha or None,
                     "error": ("upload verification failed: remote SHA-256 does not match "
                               "(partial write, or the file was removed/quarantined)")}
         p.report(total, "upload complete")
-        return {"ok": True, "remote_path": remote_path, "bytes": total,
-                "channel": channel or "chunked", "seconds": round(secs, 1),
-                "mbps": round(total / MB / secs, 2), "sha256": sha, "verified": True}
+        out = {"ok": True, "remote_path": remote_path, "bytes": total,
+               "channel": actual_channel or "chunked", "seconds": round(secs, 1),
+               "mbps": round(total / MB / secs, 2), "sha256": sha, "verified": True}
+        if execute:
+            out["exec"] = _execute_remote(ctx, host, remote_path, args=args, cwd=cwd,
+                                          wait=wait, elevated=elevated, as_user=as_user,
+                                          session_id=session_id, timeout=timeout)
+        return out
 
     @mcp.tool
-    def file_download(remote_path: str, local_path: str, host: Optional[str] = None) -> dict:
-        """Download a file from a box to the operator machine."""
-        data = ctx.transport_for(host).download(remote_path)
-        with open(local_path, "wb") as f:
-            f.write(data)
-        return {"ok": True, "local_path": local_path, "bytes": len(data)}
+    def write_encoded(path: str, content: str = "", content_base64: str = "",
+                      host: Optional[str] = None, encoding: str = "xor", key: str = "",
+                      decode: bool = True, encoded_path: Optional[str] = None,
+                      expected_sha256: str = "", execute: bool = False, args: str = "",
+                      cwd: str = "", wait: bool = True, cleanup_decoded: bool = False,
+                      cleanup_encoded: bool = True, elevated: bool = False,
+                      as_user: bool = False, session_id: Optional[int] = None,
+                      timeout: int = 300) -> dict:
+        """Write encoded bytes to a box, then optionally atomically decode+verify+run (for samples Defender may quarantine). Input content (text) or content_base64 (binary); encoding xor|base64|gzip|gzip+xor|none with optional hex key. Blob goes to encoded_path (default path+'.enc' when decoding). decode=True verifies SHA-256 before moving to path; execute/args/cwd/wait/cleanup_decoded run it (elevated/as_user/session_id); cleanup_encoded removes the blob. Returns path, sha256, encoding, key, verified, exec."""
+        if content_base64 and content:
+            return {"ok": False, "error": "provide either content or content_base64, not both"}
+        if content_base64:
+            try:
+                data = base64.b64decode(content_base64, validate=True)
+            except Exception as e:  # noqa: BLE001
+                return {"ok": False, "error": f"invalid content_base64: {e}"}
+        else:
+            data = content.encode("utf-8")
+        sha = hashlib.sha256(data).hexdigest()
+        want = (expected_sha256 or "").strip().lower()
+        if want and want != sha:
+            return {"ok": False, "error": f"expected_sha256 mismatch: local file is {sha}",
+                    "sha256": sha}
+        t = ctx.transport_for(host)
+        if decode and getattr(t, "is_posix", lambda: False)():
+            return {"ok": False, "error": "write_encoded decode/execute is Windows/PowerShell "
+                                          "only; use decode=False on POSIX"}
+        try:
+            enc_bytes, meta = transfer.encode_payload(data, encoding, key)
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
+        target = encoded_path or (path + ".enc" if decode else path)
+        try:
+            t.upload(enc_bytes, target, timeout=timeout)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": f"upload encoded blob failed: {type(e).__name__}: {e}"}
+        out: dict = {
+            "ok": True, "path": target, "bytes": len(data), "encoded_bytes": len(enc_bytes),
+            "encoding": meta["encoding"], "key": meta["key"], "sha256": sha,
+            "encoded_sha256": hashlib.sha256(enc_bytes).hexdigest(), "decoded": False,
+        }
+        if not decode:
+            out["note"] = "encoded blob written only (decode=False); no decoded file created"
+            return out
+        dec = _decode_remote(ctx, host, target, path, encoding=meta["encoding"],
+                             key=meta["key"], expected_sha256=sha,
+                             cleanup_encoded=cleanup_encoded, timeout=timeout)
+        if not isinstance(dec, dict) or "error" in dec:
+            out.update({"ok": False, "decoded": False,
+                        "error": (dec or {}).get("error", "decode failed")
+                        if isinstance(dec, dict) else "decode failed"})
+            return out
+        out.update({"ok": True, "path": path, "decoded": True, "verified": True,
+                    "remote_sha256": dec.get("sha256"), "decoded_bytes": dec.get("bytes")})
+        cleaned = False
+        if execute:
+            ex = _execute_remote(ctx, host, path, args=args, cwd=cwd, wait=wait,
+                                 elevated=elevated, as_user=as_user, session_id=session_id,
+                                 timeout=timeout)
+            out["exec"] = ex
+            if cleanup_decoded and wait:
+                cleaned = True
+            elif cleanup_decoded and not wait:
+                out["note"] = "cleanup_decoded skipped: process still running (wait=False)"
+        elif cleanup_decoded:
+            cleaned = True
+        if cleaned:
+            try:
+                t.run_ps(f"Remove-Item -LiteralPath {ps.ps_string(path)} -Force "
+                         "-ErrorAction SilentlyContinue", timeout=30)
+                out["decoded_cleaned"] = True
+            except Exception:  # noqa: BLE001
+                out["decoded_cleaned"] = False
+        return out
+
+    @mcp.tool
+    def file_download(remote_path: str, local_path: str, host: Optional[str] = None,
+                      timeout: int = 300, expected_sha256: str = "",
+                      overwrite: bool = True) -> dict:
+        """Download a file from a box to the operator machine atomically (temp then rename), with SHA-256/bytes/channel/throughput stats. expected_sha256 mismatch fails without touching an existing destination; overwrite=False refuses replacement."""
+        if not overwrite and os.path.exists(local_path):
+            return {"ok": False, "error": f"local file exists: {local_path}"}
+        t = ctx.transport_for(host)
+        started = time.time()
+        data = t.download(remote_path, timeout=timeout)
+        secs = max(time.time() - started, 0.001)
+        sha = hashlib.sha256(data).hexdigest()
+        want = (expected_sha256 or "").strip().lower()
+        if want and want != sha:
+            return {"ok": False, "error": (f"download verification failed: remote SHA-256 {sha} "
+                                           f"does not match expected {want}"),
+                    "bytes": len(data), "sha256": sha}
+        parent = os.path.dirname(os.path.abspath(local_path)) or "."
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix="winrdp_dl_", dir=parent)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, local_path)
+        except Exception:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+        return {"ok": True, "local_path": local_path, "bytes": len(data),
+                "sha256": sha, "verified": True,
+                "channel": t.file_channel() or "chunked",
+                "seconds": round(secs, 1), "mbps": round(len(data) / MB / secs, 2)}
 
     @mcp.tool
     def file_delete(path: str, host: Optional[str] = None, recurse: bool = False) -> dict:
@@ -296,38 +701,65 @@ def register(mcp, ctx) -> None:
         r = ctx.exec_ps(f"takeown /F {ps.ps_string(path)} {rec}/A", host=host, elevated=True, timeout=300)
         return {"stdout": r.stdout, "stderr": r.stderr, "rc": r.rc}
 
+    def _fetch_url(ctx, host, url: str, dest: str, timeout: int, expected_sha256: str,
+                   expected_size: int, resume: bool, headers: Optional[dict],
+                   max_redirects: int, progress=None) -> dict:
+        t = ctx.transport_for(host)
+        body = transfer.http_pull_ps_body(
+            url, dest, expected_sha256=expected_sha256, expected_size=expected_size,
+            gzip_encoded=False, resume=resume, timeout=timeout, headers=headers,
+            max_redirects=max_redirects)
+        body += (";$fi=Get-Item -LiteralPath $dp;"
+                 "$result=@{path=$fi.FullName;bytes=$__http_bytes;sha256=$__http_sha;"
+                 "status=$__http_status;final_url=$__http_final_url;resumed=$__http_resumed;"
+                 "downloaded_bytes=$__http_downloaded_bytes}")
+        started = time.time()
+        if getattr(t, "name", "") == "local":
+            r = t.run_ps(ps.wrap_json(body), timeout=max(int(timeout), 60) + 30)
+        else:
+            r = ctx.run_long(ps.wrap_json(body), host=host, timeout=timeout,
+                             progress=progress)
+        data = ps.parse_json(r.stdout)
+        secs = max(time.time() - started, 0.001)
+        if isinstance(data, dict) and "error" in data and "bytes" not in data:
+            raise RuntimeError(f"download failed: {data['error']}")
+        if isinstance(data, dict):
+            data.setdefault("ok", True)
+            data.setdefault("verified", bool(expected_sha256))
+            data["seconds"] = round(secs, 1)
+            data["mbps"] = round(int(data.get("bytes") or 0) / MB / secs, 2)
+            data["resumed"] = bool(data.get("resumed"))
+        return data
+
     @mcp.tool
     def download_file(url: str, dest: str, host: Optional[str] = None, timeout: int = 600,
+                      expected_sha256: str = "", expected_size: int = 0,
+                      resume: bool = True, headers: Optional[dict] = None,
+                      max_redirects: int = 8,
                       mcp_ctx: Context | None = None) -> dict:
-        """Download a URL directly onto a box (server-side) and save it to `dest`.
-
-        Runs the download in a detached SYSTEM task that is polled with short calls, so it
-        SURVIVES a slow/large transfer that would otherwise drop the WinRM session mid-way
-        (no single long-held request). TLS 1.2/1.3; tries WebClient, falls back to
-        Invoke-WebRequest. Returns {path, bytes, sha256} only once the file is complete.
-        """
+        """Download a URL on the box itself into dest, run as a detached polled SYSTEM task so large/slow transfers survive WinRM limits. Follows redirects (max_redirects), TLS 1.2/1.3, resumes .part when resume=True, verifies expected_sha256/expected_size before moving into place. Returns path, bytes, sha256, verified, resumed, final_url, timing."""
         p = Progress(mcp_ctx, 100)
         p.report(5, f"downloading {url} on the box")
-        body = (
-            "try{[Net.ServicePointManager]::SecurityProtocol="
-            "[Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13}catch{"
-            "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12};"
-            f"$u={ps.ps_string(url)};$dest={ps.ps_string(dest)};"
-            "$d=Split-Path $dest -Parent;"
-            "if($d -and -not(Test-Path $d)){New-Item -ItemType Directory -Path $d -Force|Out-Null};"
-            "try{(New-Object Net.WebClient).DownloadFile($u,$dest)}"
-            "catch{Invoke-WebRequest -Uri $u -OutFile $dest -UseBasicParsing};"
-            "$fi=Get-Item -LiteralPath $dest;"
-            "$result=@{path=$fi.FullName;bytes=$fi.Length;"
-            "sha256=(Get-FileHash -LiteralPath $fi.FullName -Algorithm SHA256).Hash}"
-        )
-        r = ctx.run_long(ps.wrap_json(body), host=host, timeout=timeout,
-                         progress=p.heartbeat("downloading"))
-        data = ps.parse_json(r.stdout)
+        data = _fetch_url(ctx, host, url, dest, timeout, expected_sha256, expected_size,
+                          resume, headers, max_redirects, p.heartbeat("downloading"))
         p.report(100, "download complete")
-        if isinstance(data, dict) and "error" in data and "path" not in data:
-            raise RuntimeError(f"download failed: {data['error']}")
         return data
+
+    @mcp.tool
+    def fetch_url_to_file(url: str, path: str, host: Optional[str] = None,
+                          timeout: int = 600, expected_sha256: str = "",
+                          expected_size: int = 0, resume: bool = True,
+                          headers: Optional[dict] = None, max_redirects: int = 8,
+                          mcp_ctx: Context | None = None) -> dict:
+        """Alias of download_file(url, path) with hash/size verification and resume.
+
+        Fetches `url` on the box itself (not locally) to `path`, following redirects and
+        verifying the SHA-256/size before atomically moving the file into place.
+        """
+        return download_file(url, path, host=host, timeout=timeout,
+                             expected_sha256=expected_sha256, expected_size=expected_size,
+                             resume=resume, headers=headers, max_redirects=max_redirects,
+                             mcp_ctx=mcp_ctx)
 
     @mcp.tool
     def tail_file(path: str, host: Optional[str] = None, lines: int = 50,
@@ -376,28 +808,10 @@ def register(mcp, ctx) -> None:
                     mirror: bool = False, exclude: Optional[list[str]] = None,
                     max_mb: Optional[float] = None, force: bool = False,
                     dry_run: bool = False, timeout: int = 900,
+                    safe_transfer: bool = False, encoding: str = "xor", key: str = "",
+                    verify: bool = True,
                     mcp_ctx: Context | None = None) -> dict:
-        """Mirror a LOCAL operator folder to a box efficiently (scan → zip → upload → expand).
-
-        The folder is SCANNED FIRST, so nothing moves blind:
-
-        * `exclude` — glob patterns to leave out. A pattern with no `/` matches the basename
-          at any depth (`node_modules`, `*.bin`, `.git`); one with `/` matches the path
-          relative to the sync root (`presets/**`, `build/out/*.bin`); a trailing `/`
-          restricts it to directories. Matching a directory prunes the whole subtree, so a
-          good exclude list also makes the scan itself fast.
-        * size guard — if what remains is bigger than the ceiling, the call is REFUSED
-          before zipping and returns the measured size plus the heaviest directories and
-          files, so you can see what to exclude. The ceiling defaults to 1 GB over a fast
-          SMB/SFTP channel and 25 MB over the slow chunked-WinRM fallback; set `max_mb`
-          explicitly (`max_mb=0` disables it) or pass `force=True`.
-        * `dry_run=True` — return exactly that manifest (file count, MB, largest entries,
-          what the excludes dropped, estimated transfer time) and transfer nothing.
-
-        `mirror=True` wipes the destination first so it matches the source exactly.
-        Returns the destination, the file count, byte/compression figures, the channel used
-        and a per-phase timing breakdown (zip / upload / expand).
-        """
+        """Mirror a local folder to a box: scan -> zip -> upload -> expand. exclude globs match basenames or relative paths (trailing / = directories); size guard max_mb/force refuses and reports heaviest entries; dry_run=True returns only the manifest; mirror=True wipes the destination; verify=True checks the archive SHA-256; safe_transfer=True uploads an encoded archive (encoding/key). Returns counts, compression, channel, sha256 and phase timings."""
         if not os.path.isdir(local_path):
             return {"ok": False, "error": f"not a directory: {local_path}"}
         prog = Progress(mcp_ctx, 100)
@@ -445,18 +859,39 @@ def register(mcp, ctx) -> None:
                 data = f.read()
             rid = binascii.hexlify(os.urandom(4)).decode()
             remote_zip = f"{REMOTE_TMP}\\sync_{rid}.zip"
+            zip_sha = hashlib.sha256(data).hexdigest()
             prog.report(35, f"uploading archive ({zip_bytes / MB:.1f} MB via {channel or 'chunked'})")
             t0 = time.time()
-            t.upload(data, remote_zip, timeout=timeout,
-                     progress=lambda done, tot: prog.report(35 + int(done / max(tot, 1) * 55),
-                                                            f"uploading archive {done}/{tot} bytes"))
+            dec_prelude = ""
+            if safe_transfer:
+                if getattr(t, "is_posix", lambda: False)():
+                    return {"ok": False, "error": "safe_transfer decode needs Windows PowerShell"}
+                enc_zip, zmeta = transfer.encode_payload(data, encoding, key)
+                remote_enc = remote_zip + ".enc"
+                t.upload(enc_zip, remote_enc, timeout=timeout,
+                         progress=lambda done, tot: prog.report(35 + int(done / max(tot, 1) * 55),
+                                                                f"uploading encoded archive {done}/{tot} bytes"))
+                dec_prelude = transfer.decode_ps_body(
+                    remote_enc, remote_zip, encoding=zmeta["encoding"], key=zmeta["key"],
+                    expected_sha256=zip_sha, cleanup_encoded=True) + ";"
+            else:
+                t.upload(data, remote_zip, timeout=timeout,
+                         progress=lambda done, tot: prog.report(35 + int(done / max(tot, 1) * 55),
+                                                                f"uploading archive {done}/{tot} bytes"))
             up_secs = time.time() - t0
             prog.report(90, "expanding on the box")
             t0 = time.time()
             clear = (f"if(Test-Path {ps.ps_string(remote_path)}){{Remove-Item -LiteralPath {ps.ps_string(remote_path)} "
                      "-Recurse -Force}};") if mirror else ""
+            check = ""
+            if verify and not safe_transfer:
+                check = (f"$__h=(Get-FileHash -LiteralPath {ps.ps_string(remote_zip)} -Algorithm SHA256).Hash.ToUpper();"
+                         f"if($__h -ne {ps.ps_string(zip_sha.upper())}){{"
+                         "Remove-Item -LiteralPath " + ps.ps_string(remote_zip) +
+                         " -Force -ErrorAction SilentlyContinue;"
+                         "throw \"archive SHA-256 mismatch: got $__h\"};")
             body = (
-                clear +
+                dec_prelude + check + clear +
                 f"New-Item -ItemType Directory -Path {ps.ps_string(remote_path)} -Force|Out-Null;"
                 f"Expand-Archive -Path {ps.ps_string(remote_zip)} -DestinationPath {ps.ps_string(remote_path)} -Force;"
                 f"Remove-Item -LiteralPath {ps.ps_string(remote_zip)} -Force;"
@@ -471,6 +906,9 @@ def register(mcp, ctx) -> None:
                 out = {"dest": remote_path, "raw": out}
             out.update({
                 "ok": True,
+                "safe_transfer": bool(safe_transfer),
+                "verified": bool(verify or safe_transfer),
+                "sha256": zip_sha,
                 "source": scan.root,
                 "files_sent": scan.file_count,
                 "bytes_local": scan.total_bytes,

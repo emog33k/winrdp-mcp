@@ -15,10 +15,7 @@ def register(mcp, ctx) -> None:
     def cim_query(query: Optional[str] = None, class_name: Optional[str] = None,
                   namespace: str = "root/cimv2", host: Optional[str] = None,
                   top: int = 100) -> list:
-        """Run an arbitrary CIM/WMI query — the escape hatch for any WMI data.
-        Provide a WQL `query` (e.g. 'SELECT * FROM Win32_BIOS') or a `class_name`.
-        Note: values are flattened to strings, so array-valued properties (e.g. IPAddress)
-        collapse to a space-joined string and nested objects render as type names."""
+        """Run a WQL query (or class_name) against CIM/WMI. Values are flattened to strings: arrays space-join and nested objects render as type names."""
         if query:
             src = f"-Query {ps.ps_string(query)}"
         elif class_name:
@@ -38,12 +35,7 @@ def register(mcp, ctx) -> None:
     def windows_features(action: str = "list", name: Optional[str] = None,
                          host: Optional[str] = None, timeout: int = 900,
                          mcp_ctx: Context | None = None) -> dict:
-        """Manage Windows features/roles. action: list | install | remove.
-
-        Auto-detects Server (Install-WindowsFeature) vs client (Enable/Disable optional
-        feature). Examples: 'Web-Server' (IIS on Server), 'Microsoft-Hyper-V',
-        'Containers'. Install/remove run elevated and may require a reboot.
-        """
+        """Manage Windows features/roles. action: list|install|remove. Auto-detects Server (Install-WindowsFeature) vs client (optional features). Install/remove run elevated and may need a reboot."""
         detect = "$srv=(Get-CimInstance Win32_OperatingSystem).ProductType -ne 1;"
         if action == "list":
             body = (
@@ -152,10 +144,112 @@ def register(mcp, ctx) -> None:
         return ctx.exec_json(body, host=host, elevated=True)
 
     @mcp.tool
-    def defender_exclusion_add(path: str, host: Optional[str] = None) -> dict:
-        """Add a path to Defender's exclusion list. Runs elevated."""
-        body = f"Add-MpPreference -ExclusionPath {ps.ps_string(path)};$result=@{{ok=$true;path={ps.ps_string(path)}}}"
-        return ctx.exec_json(body, host=host, elevated=True)
+    def defender_events(count: int = 50, since_hours: int = 0,
+                        event_ids: Optional[list[int]] = None,
+                        host: Optional[str] = None, include_raw: bool = False,
+                        oldest_first: bool = False) -> list:
+        """Recent Defender operational events in compact form. Defaults to IDs 1116, 1117, 5007; each entry has time, event_id, name, threat_id, path, process, action, user, severity, old_value, new_value, error. include_raw adds EventData. Filter by since_hours, count (1..1000), event_ids."""
+        ids = list(event_ids) if event_ids is not None else [1116, 1117, 5007]
+        if not ids or any(not isinstance(i, int) or i <= 0 or i > 65535 for i in ids):
+            return [{"error": "event_ids must be a non-empty list of integers in 1..65535"}]
+        if not (1 <= int(count) <= 1000):
+            return [{"error": "count must be between 1 and 1000"}]
+        if not (0 <= int(since_hours) <= 24 * 365):
+            return [{"error": "since_hours must be between 0 and 8760"}]
+        id_ps = ",".join(str(int(i)) for i in ids)
+        filt = "@{LogName=$log;Id=@(" + id_ps + ")}"
+        body = (
+            "$log='Microsoft-Windows-Windows Defender/Operational';"
+            f"$flt={filt};"
+            f"if({int(since_hours)} -gt 0){{$flt['StartTime']=(Get-Date).AddHours(-{int(since_hours)})}};"
+            f"$ev=@(Get-WinEvent -FilterHashtable $flt -MaxEvents {int(count)} "
+            "-ErrorAction SilentlyContinue);"
+            + ("$ev=@($ev|Sort-Object TimeCreated);" if oldest_first else "")
+            + "$out=@();"
+            "foreach($e in $ev){"
+            "$data=@{};"
+            "try{[xml]$x=$e.ToXml();"
+            "foreach($d in @($x.Event.EventData.Data)){"
+            "if($d.Name -and $null -ne $d.'#text'){$data[[string]$d.Name]=[string]$d.'#text'}"
+            "elseif($d.'#text'){if(-not $data.ContainsKey('Value')){$data['Value']=[string]$d.'#text'}}"
+            "}}catch{};"
+            "function __v($k){if($data.ContainsKey($k)){return $data[$k]}else{return $null}};"
+            "$out+=@{time=if($e.TimeCreated){$e.TimeCreated.ToString('o')}else{$null};"
+            "event_id=[int]$e.Id;name=(__v 'Threat Name');threat_id=(__v 'Threat ID');"
+            "path=(__v 'Path');process=(__v 'Process Name');action=(__v 'Action Name');"
+            "user=(__v 'Detection User');severity=(__v 'Severity Name');"
+            "old_value=(__v 'Old Value');new_value=(__v 'New Value');"
+            "error=(__v 'Error Description');"
+            + ("fields=$data" if include_raw else "fields=$null") +
+            "}"
+            "};"
+            "$result=@($out)"
+        )
+        return ps.as_list(ctx.exec_json(body, host=host, elevated=True, timeout=180))
+    @mcp.tool
+    def defender_exclusion_add(path: Optional[str] = None, host: Optional[str] = None,
+                               extension: Optional[str] = None,
+                               process: Optional[str] = None,
+                               ip: Optional[str] = None) -> dict:
+        """Add a Defender exclusion: a path, extension, process or IP address. Runs elevated."""
+        lines = []
+        added = []
+        if path:
+            lines.append(f"Add-MpPreference -ExclusionPath {ps.ps_string(path)}")
+            added.append(f"path:{path}")
+        if extension:
+            lines.append(f"Add-MpPreference -ExclusionExtension {ps.ps_string(extension)}")
+            added.append(f"extension:{extension}")
+        if process:
+            lines.append(f"Add-MpPreference -ExclusionProcess {ps.ps_string(process)}")
+            added.append(f"process:{process}")
+        if ip:
+            lines.append(f"Add-MpPreference -ExclusionIpAddress {ps.ps_string(ip)}")
+            added.append(f"ip:{ip}")
+        if not lines:
+            return {"error": "provide path, extension, process or ip"}
+        lines.append("$result=@{ok=$true;added=@(" + ",".join(ps.ps_string(a) for a in added) + ")}")
+        return ctx.exec_json(";".join(lines), host=host, elevated=True)
+
+    @mcp.tool
+    def defender_exclusions_set(paths: Optional[list[str]] = None,
+                                extensions: Optional[list[str]] = None,
+                                processes: Optional[list[str]] = None,
+                                ips: Optional[list[str]] = None,
+                                replace: bool = False,
+                                host: Optional[str] = None) -> dict:
+        """Set Defender exclusions in bulk. `replace=True` clears existing values of each
+        category you supply before adding the new list (e.g. restore a baseline). Only the
+        categories passed (not None) are touched. Runs elevated."""
+        cats = [
+            ("paths", "ExclusionPath", paths),
+            ("extensions", "ExclusionExtension", extensions),
+            ("processes", "ExclusionProcess", processes),
+            ("ips", "ExclusionIpAddress", ips),
+        ]
+        lines: list[str] = ["$cur=Get-MpPreference -ErrorAction SilentlyContinue;"]
+        applied: dict = {}
+        for name, param, values in cats:
+            if values is None:
+                continue
+            vals = [str(v) for v in values]
+            if replace:
+                lines.append(
+                    "foreach($v in @($cur.Exclusion" + param.replace("Exclusion", "") + ")){"
+                    "if($v){try{Remove-MpPreference -" + param + " $v -ErrorAction SilentlyContinue}catch{}}}"
+                )
+            for v in vals:
+                lines.append(f"Add-MpPreference -{param} {ps.ps_string(v)}")
+            applied[name] = vals
+        lines.append("$result=@{ok=$true;applied=$applied;replace=" +
+                     ("$true" if replace else "$false") + "}")
+        # Replace the placeholder with the actual PowerShell hashtable.
+        lines[-1] = ("$result=@{ok=$true;replace=" + ("$true" if replace else "$false") +
+                     ";counts=@{paths=" + str(len(applied.get("paths", []))) +
+                     ";extensions=" + str(len(applied.get("extensions", []))) +
+                     ";processes=" + str(len(applied.get("processes", []))) +
+                     ";ips=" + str(len(applied.get("ips", []))) + "}}")
+        return ctx.exec_json(";".join(lines), host=host, elevated=True)
 
     @mcp.tool
     def defender_exclusions(host: Optional[str] = None) -> dict:

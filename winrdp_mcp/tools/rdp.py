@@ -126,13 +126,7 @@ def register(mcp, ctx) -> None:
     def rdp_connection_file(host: Optional[str] = None, save_path: Optional[str] = None,
                             fullscreen: bool = True, multimon: bool = False,
                             store_credentials: bool = True) -> dict:
-        """Generate a ready-to-use .rdp file on the operator machine for a registered box.
-
-        Uses the box's stored address/port/username. If store_credentials and the operator
-        is Windows, the password is stored via cmdkey directly (never returned to you), so
-        mstsc connects without prompting. The plaintext password is never placed in the
-        tool result.
-        """
+        """Generate a ready-to-use .rdp file locally for a registered box. With store_credentials on Windows, the password is stored via cmdkey (never returned or placed in the tool result)."""
         h = ctx.resolve(host)
         addr = f"{h.host}:{h.rdp_port}"
         user = f"{h.domain}\\{h.username}" if h.domain else h.username
@@ -186,14 +180,7 @@ def register(mcp, ctx) -> None:
     @mcp.tool
     def install_rdp_wrapper(host: Optional[str] = None, url: Optional[str] = None,
                             timeout: int = 600, mcp_ctx: Context | None = None) -> dict:
-        """Install RDP Wrapper to allow concurrent RDP sessions on client SKUs (Win10/11),
-        which the built-in single-session limit otherwise blocks.
-
-        Provide `url` to a RDPWrap installer zip (e.g. a community
-        RDPWrap-Installer release). Downloads and runs its install.bat elevated, then
-        updates rdpwrap.ini. Without a url, returns guidance and flips the supported policy.
-        Note: this modifies termsrv behaviour — use only on boxes you own.
-        """
+        """Install RDP Wrapper for concurrent RDP sessions on client SKUs (Win10/11). Pass url to a RDPWrap installer zip to download and run install.bat elevated and update rdpwrap.ini; without url returns guidance. Modifies termsrv behavior — use only on owned boxes."""
         if not url:
             body = (
                 f"Set-ItemProperty -Path '{TS_KEY}' -Name fSingleSessionPerUser -Value 0 -Type DWord;"

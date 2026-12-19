@@ -137,8 +137,19 @@ class Context:
             if kill_on_timeout:
                 return self._run_killable(h, t, script, timeout)
             return t.run_ps(script, timeout=timeout)
-        except Exception:
+        except Exception as e:
             _log.warning("exec failed on %s [%s] after %.1fs", h.alias, mode, time.time() - start)
+            # Local/transport timeouts are ambiguous: the remote command may still be
+            # running. Make that explicit and point at the supervised detach flow.
+            msg = str(e).lower()
+            if not isinstance(e, TransportError) and (
+                    type(e).__name__ in ("TimeoutExpired", "Timeout", "ReadTimeout")
+                    or "timed out" in msg or "timeout" in msg):
+                raise TransportError(
+                    f"command timed out on {h.alias} after {timeout}s; the remote command may "
+                    "still be running on the box (a local timeout does not stop it). Use "
+                    "detach=True and task_status()/task_stop() to supervise long jobs."
+                ) from e
             raise
         finally:
             _log.debug("exec %s [%s via %s] %.1fs", h.alias, mode, t.name, time.time() - start)

@@ -31,31 +31,19 @@ def register(mcp, ctx) -> None:
         rdp_port: int = 3389,
         winrm_cert_validation: str = "ignore",
         ssh_host_key_policy: str = "auto",
+        console_encoding: str = "",
         tags: str = "",
         make_active: bool = True,
         expected_name: str = "",
     ) -> dict:
-        """Register a Windows box in the encrypted inventory.
-
-        transport: "auto" (WinRM then SSH), "winrm", "ssh", or "local".
-        winrm_cert_validation: "ignore" (self-signed, default) or "validate" (require a
-        trusted cert — recommended for production over HTTPS).
-        ssh_host_key_policy: "auto" (trust-on-first-use) or "reject" (known_hosts only).
-        tags: optional comma-separated labels for fan-out grouping (e.g. "prod,web").
-        expected_name: expected $env:COMPUTERNAME (NetBIOS name). test_host/provision_host
-        fail the identity step when the box reports a different name — catches a
-        mis-pointed IP or a reused alias.
-        winrm_auth: "ntlm" (default) or "basic". Leave empty to use WINRDP_DEFAULT_WINRM_AUTH
-        (handy when your operator network is behind a proxy that breaks NTLM — set it to
-        'basic' once and every add_host defaults to Basic).
-        Credentials are stored encrypted at rest. Set make_active to target it by default.
-        """
+        """Register a box in the encrypted inventory. transport auto|winrm|ssh|local; winrm_cert_validation ignore|validate; ssh_host_key_policy auto|reject; console_encoding e.g. cp866/cp1251 if output is mojibake; tags csv; expected_name enforces COMPUTERNAME; winrm_auth ntlm|basic (or WINRDP_DEFAULT_WINRM_AUTH). make_active targets it by default."""
         auth = winrm_auth or os.environ.get("WINRDP_DEFAULT_WINRM_AUTH", "") or "ntlm"
         h = Host(
             alias=alias, host=host, username=username, password=password, domain=domain,
             transport=transport, use_ssl=use_ssl, winrm_auth=auth,
             winrm_port=winrm_port, ssh_port=ssh_port, rdp_port=rdp_port,
             winrm_cert_validation=winrm_cert_validation, ssh_host_key_policy=ssh_host_key_policy,
+            console_encoding=console_encoding,
             tags=[t.strip() for t in tags.split(",") if t.strip()],
             expected_name=expected_name.strip(),
         )
@@ -104,19 +92,7 @@ def register(mcp, ctx) -> None:
 
     @mcp.tool
     def test_host(host: Optional[str] = None, expected_name: Optional[str] = None) -> dict:
-        """Prove a box is actually healthy, not just that one command returned rc=0.
-
-        Runs the full matrix (identity, principal, transfer, elevation, session, platform)
-        and returns {ok, failed_step, steps, capabilities}. `ok` is true only when every
-        step passes; a failed probe invalidates the cached transport so the next call
-        reconnects instead of reusing a wedged session.
-
-        The port scan is advisory: a transparent proxy/VPN makes every port look open, so
-        `ports_reliable` is false (checked with a connect to a guaranteed-dead IP) and
-        `ports` must never be read as health. `expected_name` defaults to the host's
-        registered expected_name; when neither is set the identity step reports the name
-        without enforcing a match.
-        """
+        """Full health matrix (identity, principal, transfer, elevation, session, platform, advisory ports). Returns ok, failed_step, steps, capabilities; a failed probe invalidates the cached transport. expected_name enforces COMPUTERNAME."""
         h = ctx.resolve(host)
         intercepts = port_open(_DEAD_IP, WINRM_HTTP_PORT, timeout=2)
         ports = _scan(h.host)
@@ -155,14 +131,7 @@ def register(mcp, ctx) -> None:
 
     @mcp.tool
     def diagnose_host(host: Optional[str] = None) -> dict:
-        """Explain WHY a box won't connect, and what to do — a connectivity doctor.
-
-        Beyond test_host's "No working transport", this detects an intercepting proxy/VPN on
-        the operator side (which makes port scans lie and breaks NTLM), shows which auth
-        schemes the WinRM listener offers, actually tries each transport and classifies the
-        real error (credentials-rejected vs timeout vs proxy-mangled NTLM), probes SSH, and
-        returns a verdict with concrete recommendations (e.g. use winrm_auth='basic', open a
-        provider-firewall port, or route the IP DIRECT in your proxy)."""
+        """Connectivity doctor: detects an intercepting proxy/VPN, lists WinRM auth schemes, tries each transport, classifies the real error, probes SSH, and returns a verdict with concrete fixes (basic auth, firewall, direct routing)."""
         from ..diagnostics import diagnose
         return diagnose(ctx.resolve(host))
 
@@ -175,20 +144,7 @@ def register(mcp, ctx) -> None:
         enable_basic: bool = False,
         mcp_ctx: Context | None = None,
     ) -> dict:
-        """Zero-config provision: make a box remotely manageable no matter its state.
-
-        Climbs a ladder — WinRM -> SSH -> SMB/WMI cold-start -> bootstrap one-liner —
-        turning on WinRM, opening the firewall, and fixing local-admin token filtering.
-        fast_transfer=True also ensures a fast file channel: SMB (ADMIN$, no install) when
-        445 is open, otherwise it installs OpenSSH so uploads use SFTP instead of the slow
-        chunked path. Run this once per box right after add_host. Returns a detailed report;
-        if it cannot auto-enable remoting, `bootstrap_oneliner` is a command to paste into
-        an existing RDP session on the box once.
-
-        enable_basic=True turns on WinRM Basic auth everywhere it runs the enable script (and
-        connects via Basic) — use it when your OPERATOR network is behind a proxy/VPN that
-        breaks NTLM. Equivalent to add_host(winrm_auth='basic') + enabling Basic on the box.
-        """
+        """Zero-config provision: climb WinRM -> SSH -> SMB/WMI -> bootstrap, enabling WinRM, firewall and local-admin token filtering. fast_transfer=True also ensures SMB or OpenSSH SFTP. enable_basic=True for operator proxies that break NTLM. Returns a report and bootstrap_oneliner when a manual paste is needed."""
         p = Progress(mcp_ctx, 100)
         return ctx.provision(host, enable_ssh=enable_ssh, allow_wmi_bootstrap=allow_wmi_bootstrap,
                              fast_transfer=fast_transfer, enable_basic=enable_basic,

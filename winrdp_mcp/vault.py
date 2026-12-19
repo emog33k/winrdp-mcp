@@ -84,6 +84,9 @@ class Host:
     #   ssh_host_key_policy:    "auto" (trust-on-first-use) | "reject" (known_hosts only)
     winrm_cert_validation: str = "ignore"
     ssh_host_key_policy: str = "auto"
+    # Remote console/command output decoding: "" = auto-detect (UTF-8, then locale/OEM),
+    # e.g. "cp866" for Russian cmd.exe output on a box whose codepage auto-detect misses.
+    console_encoding: str = ""
     # populated by provision(): which transport actually works right now
     resolved_transport: str = ""
     notes: str = ""

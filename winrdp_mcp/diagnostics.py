@@ -131,7 +131,8 @@ def diagnose(h: Host) -> dict:
     # 5) SSH reachability (real banner/handshake).
     try:
         s = SSHTransport(h.host, h.username, h.password, port=h.ssh_port,
-                         host_key_policy=getattr(h, "ssh_host_key_policy", "auto"))
+                         host_key_policy=getattr(h, "ssh_host_key_policy", "auto"),
+                         console_encoding=getattr(h, "console_encoding", ""))
         rep["ssh"] = {"ok": bool(s.probe())}
         try:
             s.close()

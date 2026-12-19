@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import base64
-from typing import Optional
+from typing import Any, Optional
 
-from .. import ps
+from .. import config, ps
 from ..models import ExecResult
 
 try:  # rich image return when available
@@ -16,10 +16,8 @@ except Exception:  # pragma: no cover
 
 def _clip(text: str, limit: int) -> tuple[str, bool]:
     """Server-side output cap. limit<=0 means unlimited."""
-    if limit <= 0 or len(text) <= limit:
-        return text, False
-    return (text[:limit] + f"\n... [truncated {len(text) - limit} chars; "
-                           "pass max_output=0 for the full output]", True)
+    clipped, cut, _ = ps.cap_output(text, limit)
+    return clipped, cut
 
 
 def register(mcp, ctx) -> None:
@@ -35,58 +33,36 @@ def register(mcp, ctx) -> None:
         kill_on_timeout: bool = False,
         session_id: Optional[int] = None,
         max_output: int = 0,
-    ) -> dict:
-        """Run a PowerShell script on a box. The universal escape hatch — anything
-        Windows can do, this can do.
-
-        Runs REMOTELY: on the box named by `host`, or on the active host (use_host) when
-        `host` is omitted — never on the operator machine unless that machine is itself a
-        registered host with transport="local".
-
-        elevated=True runs it with a full (unfiltered) token via a one-shot Scheduled Task.
-        as_user=True runs it inside the interactive RDP user's desktop session (for GUI).
-        detach=True launches it fire-and-forget in a Scheduled Task so a background process
-        (e.g. an HTTP server) SURVIVES the session close — a normal run/Start-Process dies
-        with the WinRM Job Object; returns the task + log paths instead of output. Check on
-        it afterwards with task_status(task) and stop it with task_stop(task).
-        loopback=True routes through a Scheduled Task so the script can reach 127.0.0.1
-        (the WinRM network-logon token blocks outbound loopback; the task's logon does not).
-
-        kill_on_timeout=True kills the remote process (and its children) when `timeout`
-        expires. By default a timeout only abandons the request — the script KEEPS RUNNING
-        on the box, holding its locks; use this for anything that must not outlive the call.
-        Not available with as_user=True (use task_stop there).
-
-        The script runs with $ErrorActionPreference='Stop' and $ProgressPreference=
-        'SilentlyContinue' (as every structured tool does), so a non-terminating error fails
-        the call with rc=1 instead of being silently ignored. Add `-ErrorAction
-        SilentlyContinue` at the cmdlet that is allowed to miss.
-
-        as_user=True additionally accepts `session_id` (from test_host's session step or
-        qwinsta) to pick a specific interactive session; without it the first Active session
-        is used.
-
-        `max_output` caps stdout/stderr server-side (0 = no cap). The MCP client may impose
-        its own limit; when this cap fires, `truncated` is true.
-
-        Returns {stdout, stderr, rc, truncated}.
-        """
+        plain_text: Optional[bool] = None,
+    ) -> Any:
+        """Run a PowerShell script on a box (remote; never local unless host uses transport=local). elevated=True runs with a full token (Scheduled Task only when needed; loopback=True forces it); as_user=True runs in the interactive desktop session (session_id optional); detach=True survives disconnect and returns task+logs; kill_on_timeout=True kills the process tree; max_output caps output; plain_text returns stdout as a string. Errors fail with rc=1. Returns {stdout, stderr, rc, truncated, stdout_bytes, stderr_bytes}."""
         if detach:
             return ctx.run_detached(script, host=host)
         r = ctx.exec_ps(script, host=host, elevated=elevated, as_user=as_user,
                         session_id=session_id, loopback=loopback, timeout=timeout,
                         kill_on_timeout=kill_on_timeout, wrap=True)
-        out, cut_out = _clip(r.stdout, max_output)
-        err, cut_err = _clip(r.stderr, max_output)
+        out, cut_out, out_bytes = ps.cap_output(r.stdout, max_output)
+        err, cut_err, err_bytes = ps.cap_output(r.stderr, max_output)
+        effective_plain = (config.env_bool("WINRDP_PLAIN_TEXT", False)
+                           if plain_text is None else bool(plain_text))
+        if effective_plain:
+            return out
         return {"stdout": out, "stderr": err, "rc": r.rc,
-                "truncated": cut_out or cut_err}
+                "truncated": cut_out or cut_err,
+                "stdout_bytes": out_bytes, "stderr_bytes": err_bytes}
 
     @mcp.tool
-    def run_cmd(command: str, host: Optional[str] = None, timeout: int = 120) -> ExecResult:
-        """Run a cmd.exe command line on a box. Returns {stdout, stderr, rc}."""
+    def run_cmd(command: str, host: Optional[str] = None, timeout: int = 120,
+                max_output: int = 0) -> ExecResult:
+        """Run a cmd.exe command line on a box. Returns {stdout, stderr, rc, truncated,
+        stdout_bytes, stderr_bytes} (`max_output` caps each stream server-side; 0 = no cap)."""
         t = ctx.transport_for(host)
         r = t.run_cmd(command, timeout=timeout)
-        return {"stdout": r.stdout, "stderr": r.stderr, "rc": r.rc}
+        out, cut_out, out_bytes = ps.cap_output(r.stdout, max_output)
+        err, cut_err, err_bytes = ps.cap_output(r.stderr, max_output)
+        return {"stdout": out, "stderr": err, "rc": r.rc,
+                "truncated": cut_out or cut_err,
+                "stdout_bytes": out_bytes, "stderr_bytes": err_bytes}
 
     @mcp.tool
     def system_info(host: Optional[str] = None) -> dict:
@@ -161,12 +137,7 @@ def register(mcp, ctx) -> None:
     @mcp.tool
     def screenshot(host: Optional[str] = None, monitor: int = 0,
                    session_id: Optional[int] = None):
-        """Capture the interactive RDP desktop of a box and return it as an image.
-
-        Runs inside the logged-on user's session so it sees the real desktop. Requires an
-        active/connected RDP session on the box; `session_id` picks one on a multi-session
-        host (omit it for the first Active session).
-        """
+        """Capture the interactive RDP desktop and return it as an image from the logged-on user's session. Requires a connected session; session_id picks one on a multi-session host."""
         cap = (
             "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;"
             "$b=[Windows.Forms.SystemInformation]::VirtualScreen;"

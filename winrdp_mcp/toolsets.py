@@ -31,6 +31,8 @@ TOOLSETS: dict[str, list[str]] = {
     "tunnel": ["tunnel"],
     "rdp": ["rdp"],
     "gui": ["gui"],
+    "monitor": ["monitor"],
+    "baseline": ["baseline"],
 }
 
 DESCRIPTIONS: dict[str, str] = {
@@ -44,6 +46,8 @@ DESCRIPTIONS: dict[str, str] = {
     "tunnel": "SSH port-forwarding to reach a box's localhost-bound services.",
     "rdp": "RDP control: enable/disable, sessions, open/console, multi-session, port.",
     "gui": "Interactive desktop automation: click, type, send-keys, OCR, UI tree, record.",
+    "monitor": "Behavior monitoring: run+observe process tree, new files, network endpoints.",
+    "baseline": "Snapshot/diff/restore box state: exclusions, files, tasks, services, users.",
 }
 
 

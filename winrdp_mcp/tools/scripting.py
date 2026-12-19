@@ -10,9 +10,9 @@ from __future__ import annotations
 import binascii
 import os
 import shlex
-from typing import Optional
+from typing import Any, Optional
 
-from .. import ps
+from .. import config, ps
 from ..config import REMOTE_TMP
 from ..progress import Context, Progress
 from . import _validate as V
@@ -57,6 +57,25 @@ def _sh_pip_args(packages: str) -> str:
     return " ".join(shlex.quote(t) for t in _pip_tokens(packages))
 
 
+def _fmt_exec(alias: str, r, *, python: Optional[str] = None, interpreter: Optional[str] = None,
+              max_output: int = 0, plain_text: Optional[bool] = None) -> Any:
+    """Format an ExecResult for a tool: plain stdout string or stats-enriched dict."""
+    out, cut_out, out_bytes = ps.cap_output(r.stdout, max_output)
+    err, cut_err, err_bytes = ps.cap_output(r.stderr, max_output)
+    plain = config.env_bool("WINRDP_PLAIN_TEXT", False) if plain_text is None else bool(plain_text)
+    if plain:
+        return out
+    d: dict = {"host": alias}
+    if python is not None:
+        d["python"] = python
+    if interpreter is not None:
+        d["interpreter"] = interpreter
+    d.update({"stdout": out, "stderr": err, "rc": r.rc,
+              "truncated": cut_out or cut_err,
+              "stdout_bytes": out_bytes, "stderr_bytes": err_bytes})
+    return d
+
+
 def register(mcp, ctx) -> None:
     # ------------------------------------------------------------------ python
     @mcp.tool
@@ -72,33 +91,10 @@ def register(mcp, ctx) -> None:
         timeout: int = 600,
         kill_on_timeout: bool = False,
         detach: bool = False,
-    ) -> dict:
-        """Run inline Python code ON A REMOTE BOX and return its output.
-
-        This NEVER runs on the operator machine. `host` names a registered box; omitting it
-        targets the *active* host (the one set with use_host — list_hosts shows which). It
-        is not a local/remote switch: `host=None` still means remote. To execute on the
-        operator machine itself, register it once with
-        add_host("local", "localhost", transport="local") and pass host="local".
-
-        The code is staged to a temp .py on the box, run by the box's own Python
-        interpreter, then deleted. `python` in the result is the interpreter path that ran
-        it and `host` is the box it ran on — check them if you are unsure where it executed.
-
-        `pip`: optional comma/space-separated packages to install first (on the box).
-        `ensure_python`: install Python automatically (winget) if it's missing.
-        `elevated`/`as_user`: full-token / interactive-desktop execution. On a POSIX SSH
-        host, `elevated=True` prefixes `sudo -n`; `as_user`/`kill_on_timeout` are Windows-only.
-        `kill_on_timeout`: kill the remote python process when `timeout` expires — by
-        default a timeout only abandons the call and the script keeps running on the box.
-        `detach=True`: launch fire-and-forget in a Scheduled Task (Windows) so the job
-        survives the MCP call/client disconnect; returns {detached, task, stdout_log,
-        stderr_log, ...}. Check it with task_status(task), stop its whole process tree with
-        task_stop(task), and read logs with tail_file. Detach runs as SYSTEM (like
-        run_powershell(detach=True)) and is not compatible with as_user=True. On a POSIX
-        SSH host it starts under nohup and returns {detached, pid, stdout_log, stderr_log}.
-        Returns {host, python, stdout, stderr, rc} for the synchronous path.
-        """
+        max_output: int = 0,
+        plain_text: Optional[bool] = None,
+    ) -> Any:
+        """Run inline Python on a remote box (never local; host=None targets the active host). Code is staged as a temp .py and run by the box interpreter. pip installs packages; ensure_python installs the runtime. Supports elevated/as_user/session_id, kill_on_timeout, max_output, plain_text. detach=True runs fire-and-forget (Scheduled Task/nohup) returning task/pid, stdout_log, stderr_log, job_id. Returns {host, python, stdout, stderr, rc, truncated, stdout_bytes, stderr_bytes}."""
         if as_user and detach:
             raise ValueError("as_user=True is not supported with detach=True; detached jobs "
                              "run via a SYSTEM Scheduled Task (use task_stop to cancel)")
@@ -137,15 +133,14 @@ def register(mcp, ctx) -> None:
                 pid = ((r.stdout or "").strip().splitlines() or [""])[-1].strip() or None
                 return {
                     "detached": True, "host": alias, "python": py, "pid": pid,
-                    "stdout_log": out_log, "stderr_log": err_log,
+                    "job_id": pid, "stdout_log": out_log, "stderr_log": err_log,
                     "note": ("running in the background under nohup; read stdout_log/"
                              "stderr_log with tail_file. POSIX has no Scheduled Task, so "
                              "task_status/task_stop are Windows-only — use the pid."),
                 }
             try:
                 r = t.run_sh(runner, timeout=timeout)
-                return {"host": alias, "python": py, "stdout": r.stdout, "stderr": r.stderr,
-                        "rc": r.rc}
+                return _fmt_exec(alias, r, python=py, max_output=max_output, plain_text=plain_text)
             finally:
                 t.run_sh(f"rm -f {shlex.quote(remote)}", timeout=30)
 
@@ -173,6 +168,8 @@ def register(mcp, ctx) -> None:
             out = dict(res) if isinstance(res, dict) else {"raw": res}
             out.setdefault("detached", True)
             out.update({"host": alias, "python": py})
+            if out.get("task"):
+                out.setdefault("job_id", out["task"])
             base_note = out.get("note") or ""
             out["note"] = ((base_note + " ") if base_note else "") + (
                 "Detached Python runs as SYSTEM; check it with task_status(task) and stop its "
@@ -183,8 +180,7 @@ def register(mcp, ctx) -> None:
             r = ctx.exec_ps(cmd, host=host, elevated=elevated, as_user=as_user,
                             session_id=session_id,
                             timeout=timeout, kill_on_timeout=kill_on_timeout)
-            return {"host": alias, "python": py, "stdout": r.stdout, "stderr": r.stderr,
-                    "rc": r.rc}
+            return _fmt_exec(alias, r, python=py, max_output=max_output, plain_text=plain_text)
         finally:
             t.run_ps(f"Remove-Item -LiteralPath {ps.ps_string(remote)} -Force -ErrorAction SilentlyContinue")
 
@@ -192,7 +188,8 @@ def register(mcp, ctx) -> None:
     def run_python_file(local_path: str, host: Optional[str] = None, args: str = "",
                         pip: str = "", elevated: bool = False,
                         session_id: Optional[int] = None, timeout: int = 600,
-                        kill_on_timeout: bool = False, detach: bool = False) -> dict:
+                        kill_on_timeout: bool = False, detach: bool = False,
+                        max_output: int = 0, plain_text: Optional[bool] = None) -> Any:
         """Upload a .py file from the operator machine and run it ON A REMOTE BOX (the one
         named by `host`, or the active host). Only the file is read locally; execution is
         remote — see run_python for the host semantics."""
@@ -200,7 +197,8 @@ def register(mcp, ctx) -> None:
             code = f.read()
         return run_python(code, host=host, args=args, pip=pip, elevated=elevated,
                           session_id=session_id, timeout=timeout,
-                          kill_on_timeout=kill_on_timeout, detach=detach)
+                          kill_on_timeout=kill_on_timeout, detach=detach,
+                          max_output=max_output, plain_text=plain_text)
 
     @mcp.tool
     def pip_install(packages: str, host: Optional[str] = None, timeout: int = 600,
@@ -235,17 +233,10 @@ def register(mcp, ctx) -> None:
         session_id: Optional[int] = None,
         timeout: int = 600,
         kill_on_timeout: bool = False,
-    ) -> dict:
-        """Run a script in any interpreter ON A REMOTE BOX (`host`, or the active host —
-        never locally; see run_python for the host semantics).
-
-        interpreter: auto | python | node | powershell | cmd | bat | vbscript (plus sh/bash
-        on a POSIX SSH host). 'auto' guesses from a shebang or obvious syntax, defaulting
-        to PowerShell. PowerShell content runs with $ErrorActionPreference='Stop'.
-        `kill_on_timeout`: kill the remote process when `timeout` expires instead of
-        leaving it running.
-        Returns {host, interpreter, stdout, stderr, rc}.
-        """
+        max_output: int = 0,
+        plain_text: Optional[bool] = None,
+    ) -> Any:
+        """Run a script in any interpreter on a remote box (host or active host; never locally). interpreter: auto|python|node|powershell|cmd|bat|vbscript (plus sh/bash on POSIX SSH). auto guesses from shebang/syntax, default PowerShell. Supports kill_on_timeout, max_output, plain_text. Returns {host, interpreter, stdout, stderr, rc, truncated, ...}."""
         interp = interpreter
         if interp == "auto":
             interp = _guess_interpreter(content)
@@ -267,8 +258,8 @@ def register(mcp, ctx) -> None:
             try:
                 r = t.run_sh(f"{shlex.quote(runner)} {shlex.quote(remote)} {args}".strip(),
                              timeout=timeout)
-                return {"host": alias, "interpreter": interp, "stdout": r.stdout,
-                        "stderr": r.stderr, "rc": r.rc}
+                return _fmt_exec(alias, r, interpreter=interp, max_output=max_output,
+                                 plain_text=plain_text)
             finally:
                 t.run_sh(f"rm -f {shlex.quote(remote)}", timeout=30)
 
@@ -278,8 +269,8 @@ def register(mcp, ctx) -> None:
             r = ctx.exec_ps(content, host=host, elevated=elevated, as_user=as_user,
                             session_id=session_id,
                             timeout=timeout, kill_on_timeout=kill_on_timeout, wrap=True)
-            return {"host": alias, "interpreter": interp, "stdout": r.stdout,
-                    "stderr": r.stderr, "rc": r.rc}
+            return _fmt_exec(alias, r, interpreter=interp, max_output=max_output,
+                             plain_text=plain_text)
 
         if interp in ("sh", "bash"):
             return {"host": alias, "error": "sh/bash require a POSIX SSH host (transport=ssh)"}
@@ -300,8 +291,8 @@ def register(mcp, ctx) -> None:
             r = ctx.exec_ps(runner.strip(), host=host, elevated=elevated, as_user=as_user,
                             session_id=session_id,
                             timeout=timeout, kill_on_timeout=kill_on_timeout)
-            return {"host": alias, "interpreter": interp, "stdout": r.stdout,
-                    "stderr": r.stderr, "rc": r.rc}
+            return _fmt_exec(alias, r, interpreter=interp, max_output=max_output,
+                             plain_text=plain_text)
         finally:
             t.run_ps(f"Remove-Item -LiteralPath {ps.ps_string(remote)} -Force -ErrorAction SilentlyContinue")
 

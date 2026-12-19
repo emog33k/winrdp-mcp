@@ -263,16 +263,19 @@ def run_elevated(
         # the caller didn't ask us to kill — unregistering a task that is still running
         # would orphan it, leaving no handle to poll or stop it with.
         if not timed_out or kill_on_timeout:
-            try:
-                transport.run_ps(
-                    f"Unregister-ScheduledTask -TaskName {ps.ps_string(task)} -Confirm:$false -ErrorAction SilentlyContinue;"
-                    "Remove-Item -LiteralPath " + ",".join(
-                        ps.ps_string(p) for p in (remote_ps, out_f, err_f, done_f)
-                    ) + " -Force -ErrorAction SilentlyContinue",
-                    timeout=30,
-                )
-            except Exception:  # noqa: BLE001
-                pass
+            cleanup_cmd = (
+                f"Unregister-ScheduledTask -TaskName {ps.ps_string(task)} -Confirm:$false -ErrorAction SilentlyContinue;"
+                "Remove-Item -LiteralPath " + ",".join(
+                    ps.ps_string(p) for p in (remote_ps, out_f, err_f, done_f)
+                ) + " -Force -ErrorAction SilentlyContinue"
+            )
+            for attempt in range(2):
+                try:
+                    transport.run_ps(cleanup_cmd, timeout=30)
+                    break
+                except Exception:  # noqa: BLE001 — best effort; retry once on a dropped link
+                    if attempt == 0:
+                        time.sleep(0.5)
 
 
 def run_detached(transport: Transport, script: str, *, run_as: str = "SYSTEM") -> dict:
@@ -307,7 +310,7 @@ def run_detached(transport: Transport, script: str, *, run_as: str = "SYSTEM") -
     )
     transport.run_ps(reg, timeout=60).raise_for_status("register detached task")
     return {
-        "detached": True, "task": task, "stdout_log": out_f, "stderr_log": err_f,
+        "detached": True, "task": task, "job_id": task, "stdout_log": out_f, "stderr_log": err_f,
         "note": ("running outside the WinRM Job Object (survives session close) and with "
                  f"loopback access. Check whether it is still alive and what it exited with "
                  f"via task_status('{task}'); read more output with tail_file(stdout_log); "

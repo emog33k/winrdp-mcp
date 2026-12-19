@@ -113,6 +113,7 @@ class Transport:
     """Abstract transport."""
 
     name = "base"
+    _console_encoding: str = ""
     _elevated: Optional[bool] = None  # cached: does this session already hold a full token?
 
     def is_elevated(self) -> bool:
@@ -254,6 +255,10 @@ class Transport:
             timeout=timeout,
         ).raise_for_status("finalize upload")
 
+    def upload_chunked(self, data: bytes, remote_path: str, timeout: int = 300, progress=None) -> None:
+        """Force the chunked fallback upload (ignoring any fast file channel)."""
+        Transport.upload(self, data, remote_path, timeout=timeout, progress=progress)
+
     def download(self, remote_path: str, timeout: int = 300) -> bytes:
         """Default download: base64-encode on the box, decode locally."""
         r = self.run_ps(
@@ -295,8 +300,10 @@ class WinRMTransport(Transport):
         domain: str = "",
         cert_validation: str = "ignore",
         ssh_host_key_policy: str = "auto",
+        console_encoding: str = "",
     ) -> None:
         self.host = host
+        self._console_encoding = console_encoding
         self._use_ssl = use_ssl
         self.port = port or (5986 if use_ssl else 5985)
         proto = "https" if use_ssl else "http"
@@ -409,8 +416,8 @@ class WinRMTransport(Transport):
             self._apply_timeout(timeout)
             r = self._run(lambda: self._session.run_ps(script), idempotent=idempotent)
         return ExecResult(
-            stdout=r.std_out.decode("utf-8", "replace"),
-            stderr=r.std_err.decode("utf-8", "replace"),
+            stdout=ps.decode_console(r.std_out, self._console_encoding),
+            stderr=ps.decode_console(r.std_err, self._console_encoding),
             rc=r.status_code,
         )
 
@@ -422,8 +429,8 @@ class WinRMTransport(Transport):
             self._apply_timeout(timeout)
             r = self._run(lambda: self._session.run_ps(script), idempotent=idempotent)
         return ExecResult(
-            stdout=r.std_out.decode("utf-8", "replace"),
-            stderr=r.std_err.decode("utf-8", "replace"),
+            stdout=ps.decode_console(r.std_out, self._console_encoding),
+            stderr=ps.decode_console(r.std_err, self._console_encoding),
             rc=r.status_code,
         )
 
@@ -442,8 +449,8 @@ class WinRMTransport(Transport):
                     "powershell", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", remote]),
                     idempotent=False)
                 return ExecResult(
-                    stdout=r.std_out.decode("utf-8", "replace"),
-                    stderr=r.std_err.decode("utf-8", "replace"),
+                    stdout=ps.decode_console(r.std_out, self._console_encoding),
+                    stderr=ps.decode_console(r.std_err, self._console_encoding),
                     rc=r.status_code,
                 )
             finally:
@@ -461,8 +468,8 @@ class WinRMTransport(Transport):
             self._apply_timeout(timeout)
             r = self._run(lambda: self._session.run_cmd("cmd.exe", ["/c", command]), idempotent=idempotent)
         return ExecResult(
-            stdout=r.std_out.decode("utf-8", "replace"),
-            stderr=r.std_err.decode("utf-8", "replace"),
+            stdout=ps.decode_console(r.std_out, self._console_encoding),
+            stderr=ps.decode_console(r.std_err, self._console_encoding),
             rc=r.status_code,
         )
 
@@ -542,7 +549,23 @@ class WinRMTransport(Transport):
                 except Exception as e:  # noqa: BLE001
                     _log.debug("winrm %s: fast upload failed (%s); chunked fallback", self.host, e)
                     self._drop_fast_channel()
-            super().upload(data, remote_path, timeout=timeout, progress=progress)
+            self.upload_chunked(data, remote_path, timeout=timeout, progress=progress)
+
+    def upload_chunked(self, data: bytes, remote_path: str, timeout: int = 300,
+                       progress=None) -> None:
+        """Chunked upload: WinRS env-var chunks when possible, else command-line chunks.
+
+        Both share the same gzip/state temp files, so a mid-upload switch resumes cleanly.
+        """
+        with self._oplock:
+            if data:
+                try:
+                    self._upload_chunked_env(data, remote_path, timeout=timeout, progress=progress)
+                    return
+                except Exception as e:  # noqa: BLE001
+                    _log.debug("winrm %s: env chunked upload failed (%s); base64 command-line fallback",
+                               self.host, e)
+            Transport.upload(self, data, remote_path, timeout=timeout, progress=progress)
 
     def upload_sensitive(self, data: bytes, remote_path: str, timeout: int = 300,
                          progress=None) -> None:
@@ -602,7 +625,87 @@ class WinRMTransport(Transport):
         with self._oplock:
             self._apply_timeout(timeout)
             out, err, rc = self._run(go, idempotent=False)
-        return ExecResult(out.decode("utf-8", "replace"), err.decode("utf-8", "replace"), rc)
+        return ExecResult(ps.decode_console(out, self._console_encoding),
+                          ps.decode_console(err, self._console_encoding), rc)
+
+    def _upload_chunked_env(self, data: bytes, remote_path: str, timeout: int = 300,
+                            progress=None) -> None:
+        """Gzip + base64 chunked upload over WinRS shell env vars (not argv/EncodedCommand).
+
+        Same on-box temp/state layout as the base :meth:`Transport.upload` (so resume works
+        across both paths), but each round-trip carries up to ~9 KB of compressed bytes by
+        default (``WINRDP_UPLOAD_ENV_CHUNK`` base64 chars, clamped to the 32 KiB env block)
+        instead of 1.6 KB on the PowerShell command line.
+        """
+        payload = gzip.compress(data)
+        digest = hashlib.sha256(payload).hexdigest()
+        b64 = base64.b64encode(payload).decode("ascii")
+        chunk_size = max(1024, min(int(config.env_int("WINRDP_UPLOAD_ENV_CHUNK", 12000)), 28000))
+        tmp = remote_path + ".gz.b64"
+        state = remote_path + ".gz.state"
+        total = len(data)
+        n_b64 = len(b64)
+        prep = (
+            f"$p={ps.ps_string(remote_path)};$t={ps.ps_string(tmp)};$s={ps.ps_string(state)};"
+            "$d=Split-Path $p -Parent;"
+            "if($d -and -not(Test-Path $d)){New-Item -ItemType Directory -Path $d -Force|Out-Null};"
+            f"$want={ps.ps_string(digest)};$have=$null;"
+            "if(Test-Path -LiteralPath $s){$have=(Get-Content -LiteralPath $s -Raw).Trim()};"
+            "if($have -ne $want){"
+            "Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue;"
+            "Set-Content -LiteralPath $s -Value $want -Encoding ascii;$off=0"
+            "}elseif(Test-Path -LiteralPath $t){$off=(Get-Item -LiteralPath $t).Length}else{$off=0};"
+            "Write-Output $off"
+        )
+        r = self.run_ps(prep, timeout=timeout)
+        r.raise_for_status("prepare upload")
+        try:
+            off = int((r.stdout or "0").strip().splitlines()[-1] or 0)
+        except (ValueError, IndexError):
+            off = 0
+        off -= off % chunk_size
+        if off < 0 or off > n_b64:
+            off = 0
+        if off:
+            self.run_ps(
+                f"$f=[IO.File]::Open({ps.ps_string(tmp)},'Open','Write');"
+                f"$f.SetLength({off});$f.Close()",
+                timeout=timeout, idempotent=False,
+            ).raise_for_status("truncate partial chunk")
+        for i in range(off, n_b64, chunk_size):
+            chunk = b64[i:i + chunk_size]
+            if i == 0:
+                script = (
+                    "$b=[Convert]::FromBase64String($env:WINRDP_UPLOAD_B64);"
+                    "[IO.File]::WriteAllBytes($env:WINRDP_UPLOAD_PATH,$b)"
+                )
+            else:
+                script = (
+                    "$b=[Convert]::FromBase64String($env:WINRDP_UPLOAD_B64);"
+                    "$f=[IO.File]::Open($env:WINRDP_UPLOAD_PATH,'Append','Write');"
+                    "try{$f.Write($b,0,$b.Length)}finally{$f.Close()}"
+                )
+            rr = self._run_ps_with_env(
+                script,
+                {"WINRDP_UPLOAD_PATH": tmp, "WINRDP_UPLOAD_B64": chunk},
+                timeout=timeout,
+            )
+            rr.raise_for_status("write env chunk")
+            if progress is not None:
+                done = min(total, int((i + len(chunk)) / n_b64 * total))
+                try:
+                    progress(done, total)
+                except Exception:  # noqa: BLE001 — progress must never break the upload
+                    pass
+        self.run_ps(
+            f"$c=[Convert]::FromBase64String((Get-Content -LiteralPath {ps.ps_string(tmp)} -Raw));"
+            "$mi=New-Object System.IO.MemoryStream(,$c);"
+            "$gz=New-Object System.IO.Compression.GZipStream($mi,[System.IO.Compression.CompressionMode]::Decompress);"
+            "$mo=New-Object System.IO.MemoryStream;$gz.CopyTo($mo);$gz.Dispose();$mi.Dispose();"
+            f"[IO.File]::WriteAllBytes({ps.ps_string(remote_path)},$mo.ToArray());$mo.Dispose();"
+            f"Remove-Item -LiteralPath {ps.ps_string(tmp)},{ps.ps_string(state)} -Force",
+            timeout=timeout,
+        ).raise_for_status("finalize upload")
 
     def _upload_via_env(self, data: bytes, remote_path: str, timeout: int = 300) -> None:
         # WinRS/WinRM env blocks are comfortably under the 32 KiB Windows limit at 12k chars.
@@ -754,9 +857,11 @@ class SSHTransport(Transport):
         port: int = 22,
         key_filename: Optional[str] = None,
         host_key_policy: str = "auto",
+        console_encoding: str = "",
     ) -> None:
         self.host = host
         self.port = port
+        self._console_encoding = console_encoding
         self._oplock = threading.RLock()  # serialize channel/SFTP use (paramiko isn't safe under races)
         self._posix: Optional[bool] = None  # cached: does this host have a POSIX shell?
         self._client = open_ssh_client(
@@ -812,8 +917,8 @@ class SSHTransport(Transport):
     def _exec(self, command: str, timeout: int) -> ExecResult:
         with self._oplock:
             stdin, stdout, stderr = self._client.exec_command(command, timeout=timeout)
-            out = stdout.read().decode("utf-8", "replace")
-            err = stderr.read().decode("utf-8", "replace")
+            out = ps.decode_console(stdout.read(), self._console_encoding)
+            err = ps.decode_console(stderr.read(), self._console_encoding)
             rc = stdout.channel.recv_exit_status()
         return ExecResult(out, err, rc)
 
@@ -890,8 +995,9 @@ class SSHTransport(Transport):
 class LocalTransport(Transport):
     name = "local"
 
-    def __init__(self, host: str = "localhost") -> None:
+    def __init__(self, host: str = "localhost", console_encoding: str = "") -> None:
         self.host = host
+        self._console_encoding = console_encoding
 
     def _powershell_exe(self) -> str:
         return "powershell.exe" if os.name == "nt" else "pwsh"
@@ -907,8 +1013,8 @@ class LocalTransport(Transport):
             timeout=timeout,
         )
         return ExecResult(
-            proc.stdout.decode("utf-8", "replace"),
-            proc.stderr.decode("utf-8", "replace"),
+            ps.decode_console(proc.stdout, self._console_encoding),
+            ps.decode_console(proc.stderr, self._console_encoding),
             proc.returncode,
         )
 
@@ -926,8 +1032,8 @@ class LocalTransport(Transport):
                 capture_output=True, timeout=timeout,
             )
             return ExecResult(
-                proc.stdout.decode("utf-8", "replace"),
-                proc.stderr.decode("utf-8", "replace"),
+                ps.decode_console(proc.stdout, self._console_encoding),
+                ps.decode_console(proc.stderr, self._console_encoding),
                 proc.returncode,
             )
         finally:
@@ -942,8 +1048,8 @@ class LocalTransport(Transport):
         else:
             proc = subprocess.run(shlex.split(command), capture_output=True, timeout=timeout)
         return ExecResult(
-            proc.stdout.decode("utf-8", "replace"),
-            proc.stderr.decode("utf-8", "replace"),
+            ps.decode_console(proc.stdout, self._console_encoding),
+            ps.decode_console(proc.stderr, self._console_encoding),
             proc.returncode,
         )
 

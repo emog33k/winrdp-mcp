@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import threading
 import time
+from typing import Any, Optional
 
 from fastmcp import FastMCP
 
@@ -61,7 +63,8 @@ READONLY = {
     "wait_for_port", "wait_for_service", "wait_for_process", "wait_for_file",
     "wait_for_window", "tail_file", "ocr_screen", "record_screen", "port_forward_list",
     "health_report", "whoami_priv", "failed_logons", "list_open_ports",
-    "list_toolsets", "diagnose_host", "task_status",
+    "list_toolsets", "diagnose_host", "task_status", "defender_events",
+    "baseline_diff", "baseline_list",
 }
 
 # Destructive tools: delete data, kill processes, cut access, or reboot. Clients should
@@ -74,6 +77,7 @@ DESTRUCTIVE = {
     "install_rdp_wrapper", "uac_set", "rdp_connect_to_console", "rdp_set_port",
     "unpersist_service", "task_stop", "defender_exclusion_remove",
     "defender_quarantine_restore", "defender_history_clear",
+    "baseline_restore", "defender_exclusions_set",
 }
 
 # Idempotent writers: converge the box to a desired state, so re-running with the same
@@ -85,6 +89,7 @@ IDEMPOTENT = {
     "rdp_allow_multiple_sessions", "grant_acl", "take_own", "make_dir",
     "defender_exclusion_add", "defender_realtime", "file_delete", "remove_host",
     "enable_toolset", "disable_toolset", "defender_exclusion_remove",
+    "defender_exclusions_set", "baseline_restore",
 }
 
 # Tools whose reach stays inside the target box (no internet/third-party endpoints) are a
@@ -100,7 +105,9 @@ CLOSED_WORLD = {
     "defender_exclusions", "defender_quarantine", "env_get",
     "list_startup", "list_installed_software", "list_windows", "ui_find",
     "health_report", "whoami_priv", "failed_logons", "list_open_ports",
-    "list_staged_tools", "list_windows", "task_status",
+    "list_staged_tools", "list_windows", "task_status", "defender_events",
+    "defender_exclusion_add", "defender_exclusions_set", "baseline_save",
+    "baseline_diff", "baseline_list", "baseline_restore", "monitor_process",
 }
 
 # Acronyms that should stay upper-cased in the human-readable display title.
@@ -119,7 +126,9 @@ def _title_for(name: str) -> str:
 def _annotations_for(name: str):
     if ToolAnnotations is None:
         return None
-    title = _title_for(name)
+    # Human titles are optional in MCP and duplicate the tool name; omitting them by
+    # default saves ~6 tokens per tool on large tool lists. WINRDP_TOOL_TITLES=1 adds them.
+    title = _title_for(name) if config.env_bool("WINRDP_TOOL_TITLES", False) else None
     open_world = name not in CLOSED_WORLD
     if name in READONLY:
         return ToolAnnotations(title=title, readOnlyHint=True, destructiveHint=False,
@@ -188,6 +197,68 @@ def _install_audit_middleware(mcp: FastMCP) -> None:
     _log.info("per-call audit log enabled (%s)", config.data_dir() / "audit.log")
 
 
+def _result_text(result) -> str:
+    if result is None:
+        return ""
+    if isinstance(result, str):
+        return result
+    for meth in ("model_dump_json", "to_json"):
+        fn = getattr(result, meth, None)
+        if callable(fn):
+            try:
+                return fn()
+            except Exception:  # noqa: BLE001
+                pass
+    content = getattr(result, "content", None)
+    if content is not None:
+        try:
+            parts = [getattr(c, "text", str(c)) for c in content]
+            return json.dumps(parts, ensure_ascii=False, default=str)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        return json.dumps(result, ensure_ascii=False, default=str)
+    except Exception:  # noqa: BLE001
+        return str(result)
+
+
+def _install_metrics_middleware(mcp: FastMCP) -> None:
+    """Opt-in per-call token/size metrics (WINRDP_TOOL_METRICS=1).
+
+    Records result character/token estimates and durations to tool_metrics.jsonl; never
+    stores raw arguments/results (only sizes + an args hash). Summarize with
+    ``winrdp-mcp token-report``.
+    """
+    from . import token_audit
+
+    if not token_audit.metrics_enabled():
+        return
+    try:
+        from fastmcp.server.middleware import Middleware
+    except Exception:  # pragma: no cover
+        _log.warning("token metrics unavailable: this FastMCP lacks middleware")
+        return
+
+    class Metrics(Middleware):
+        async def on_call_tool(self, context, call_next):
+            name = getattr(context.message, "name", "")
+            args = getattr(context.message, "arguments", None) or {}
+            started = time.time()
+            ok, err, result = True, None, None
+            try:
+                result = await call_next(context)
+                return result
+            except Exception as e:
+                ok, err = False, f"{type(e).__name__}: {e}"
+                raise
+            finally:
+                token_audit.record_call_metric(
+                    name, args, ok, (time.time() - started) * 1000, _result_text(result), err)
+
+    mcp.add_middleware(Metrics())
+    _log.info("token metrics enabled (%s)", token_audit.metrics_path())
+
+
 def _install_confirm_middleware(mcp: FastMCP, destructive: set[str]) -> None:
     """Opt-in server-side confirmation for destructive tools (MCP 2026 elicitation).
 
@@ -233,7 +304,7 @@ def _install_confirm_middleware(mcp: FastMCP, destructive: set[str]) -> None:
     _log.info("destructive-tool confirmation enabled (%d tools)", len(destructive))
 
 
-def _install_tool_wrapper(mcp: FastMCP) -> None:
+def _install_tool_wrapper(mcp: FastMCP) -> dict:
     """Wrap ``mcp.tool`` so every tool gets safety annotations and honours the allowlist.
 
     WINRDP_ENABLED_TOOLS (csv) — if set, ONLY these tools are registered.
@@ -242,6 +313,11 @@ def _install_tool_wrapper(mcp: FastMCP) -> None:
     enabled = _csv_env("WINRDP_ENABLED_TOOLS")
     disabled = _csv_env("WINRDP_DISABLED_TOOLS")
     original = mcp.tool
+    registry: dict[str, Any] = {}
+    try:
+        mcp._winrdp_tool_registry = registry  # used by the `batch` meta-tool
+    except Exception:  # noqa: BLE001
+        pass
 
     def wrapper(fn=None, **kwargs):
         def apply(f):
@@ -253,14 +329,124 @@ def _install_tool_wrapper(mcp: FastMCP) -> None:
                 ann = _annotations_for(name)
                 if ann is not None:
                     kwargs["annotations"] = ann
-            return original(f, **kwargs)
+            result = original(f, **kwargs)
+            registry[name] = f
+            return result
 
         if fn is not None and callable(fn):
             return apply(fn)
         return apply  # used as @mcp.tool(...)
 
     mcp.tool = wrapper  # type: ignore[assignment]
+    return registry
 
+
+def _jsonable(value: Any) -> Any:
+    """Convert a tool return value into something JSON-serializable for the batch result."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_jsonable(v) for v in value]
+    data = getattr(value, "data", None)
+    fmt = getattr(value, "format", None)
+    if isinstance(data, (bytes, bytearray)):
+        import base64
+        return {"type": type(value).__name__, "format": fmt,
+                "base64": base64.b64encode(bytes(data)).decode("ascii")}
+    if hasattr(value, "model_dump"):
+        try:
+            return _jsonable(value.model_dump())
+        except Exception:  # noqa: BLE001
+            pass
+    return {"type": type(value).__name__, "repr": repr(value)[:1000]}
+
+
+def _register_batch_tool(mcp: FastMCP, registry: Optional[dict] = None) -> None:
+    """Register a meta-tool that runs several winrdp-mcp tool calls in one MCP request.
+
+    Useful for clients/scripts that otherwise spawn a fresh MCP client process per call:
+    one `batch(calls=[{tool, args}, ...])` round-trip executes them sequentially in-process.
+    """
+    if registry is None:
+        registry = getattr(mcp, "_winrdp_tool_registry", {})
+
+    @mcp.tool
+    async def batch(calls: list[dict], continue_on_error: bool = True,
+                    host: Optional[str] = None, max_calls: int = 100) -> dict:
+        """Run multiple winrdp-mcp tool calls sequentially in one MCP request.
+
+        `calls` is a list of {"tool": "<name>", "args": {...}} objects (aliases: "name"
+        for tool, "arguments" for args). `host` (optional) fills in `args.host` for any
+        inner tool that accepts a host and did not specify one. Results are returned as
+        {"results": [{"index", "tool", "ok", "result"|"error"}], "count", "errors"}.
+        `continue_on_error=False` stops at the first exception (or result with ok=false);
+        `max_calls` caps the list (default 100) to keep one request bounded. The meta-tool
+        itself cannot be nested. Note: inner destructive tools are NOT individually
+        confirmation-gated here — do not put destructive calls into a batch when your
+        client relies on elicitation gating for them.
+        """
+        if not isinstance(calls, list) or not calls:
+            return {"error": "calls must be a non-empty list of {tool, args} objects",
+                    "results": [], "count": 0, "errors": 0}
+        if not (1 <= int(max_calls) <= 500):
+            return {"error": "max_calls must be between 1 and 500"}
+        if len(calls) > int(max_calls):
+            return {"error": f"too many calls ({len(calls)} > max_calls={int(max_calls)})"}
+        results: list[dict] = []
+        errors = 0
+        for idx, item in enumerate(calls):
+            if not isinstance(item, dict):
+                results.append({"index": idx, "tool": None, "ok": False,
+                                "error": "each call must be an object {tool, args}"})
+                errors += 1
+                if not continue_on_error:
+                    break
+                continue
+            name = item.get("tool") or item.get("name")
+            args = item.get("args", item.get("arguments", {}))
+            if not isinstance(args, dict):
+                results.append({"index": idx, "tool": name, "ok": False,
+                                "error": "args must be an object"})
+                errors += 1
+                if not continue_on_error:
+                    break
+                continue
+            if name == "batch" or not name or name not in registry:
+                results.append({"index": idx, "tool": name, "ok": False,
+                                "error": f"unknown tool {name!r}"})
+                errors += 1
+                if not continue_on_error:
+                    break
+                continue
+            fn = registry[name]
+            call_args = dict(args)
+            if host is not None and "host" not in call_args:
+                try:
+                    if "host" in inspect.signature(fn).parameters:
+                        call_args["host"] = host
+                except (TypeError, ValueError):
+                    pass
+            try:
+                out = fn(**call_args)
+                if inspect.isawaitable(out):
+                    out = await out
+                out = _jsonable(out)
+                ok = not (isinstance(out, dict) and (
+                    ("error" in out and len(out) == 1) or out.get("ok") is False))
+                results.append({"index": idx, "tool": name, "ok": ok, "result": out})
+                if not ok:
+                    errors += 1
+                    if not continue_on_error:
+                        break
+            except Exception as e:  # noqa: BLE001 — batch reports per-call failures
+                errors += 1
+                results.append({"index": idx, "tool": name, "ok": False,
+                                "error": f"{type(e).__name__}: {e}"})
+                if not continue_on_error:
+                    break
+        return {"results": results, "count": len(results), "errors": errors}
 
 def build_server(*, local: bool = False, seed_host: Host | None = None,
                  debug: bool = False) -> tuple[FastMCP, Context]:
@@ -270,8 +456,9 @@ def build_server(*, local: bool = False, seed_host: Host | None = None,
         ctx.vault.add(seed_host, make_active=True)
 
     mcp = FastMCP("winrdp-mcp", instructions=INSTRUCTIONS)
-    _install_tool_wrapper(mcp)
+    tool_registry = _install_tool_wrapper(mcp)
     _install_audit_middleware(mcp)
+    _install_metrics_middleware(mcp)
     if os.environ.get("WINRDP_CONFIRM_DESTRUCTIVE", "").strip() in ("1", "true", "yes", "on"):
         _install_confirm_middleware(mcp, DESTRUCTIVE)
 
@@ -288,6 +475,7 @@ def build_server(*, local: bool = False, seed_host: Host | None = None,
         toolsets.register(mcp, ctx)
     else:
         register_all(mcp, ctx, profile=profile)
+    _register_batch_tool(mcp, tool_registry)
     prompts.register(mcp, ctx)
     resources.register(mcp, ctx)
     _log.info("winrdp-mcp %s ready (profile=%s, %d hosts in inventory)",

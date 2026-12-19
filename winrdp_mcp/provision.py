@@ -160,8 +160,11 @@ class ProvisionReport:
     failed_step: Optional[str] = None
     steps: list = field(default_factory=list)
     health: dict = field(default_factory=dict)
+    recommendations: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
+        if not self.recommendations:
+            _add_recommendations(self)
         return {
             "alias": self.alias,
             "host": self.host,
@@ -177,6 +180,7 @@ class ProvisionReport:
             "steps": self.steps,
             "health": self.health,
             "message": self.message,
+            "recommendations": self.recommendations,
         }
 
 
@@ -200,6 +204,7 @@ def _try_winrm(h: Host, use_ssl: bool) -> Optional[WinRMTransport]:
             auth=h.winrm_auth, domain=h.domain,
             cert_validation=getattr(h, "winrm_cert_validation", "ignore"),
             ssh_host_key_policy=getattr(h, "ssh_host_key_policy", "auto"),
+            console_encoding=getattr(h, "console_encoding", ""),
         )
         if t.probe():
             return t
@@ -211,7 +216,8 @@ def _try_winrm(h: Host, use_ssl: bool) -> Optional[WinRMTransport]:
 def _try_ssh(h: Host) -> Optional[SSHTransport]:
     try:
         t = SSHTransport(h.host, h.username, h.password, port=h.ssh_port,
-                         host_key_policy=getattr(h, "ssh_host_key_policy", "auto"))
+                         host_key_policy=getattr(h, "ssh_host_key_policy", "auto"),
+                         console_encoding=getattr(h, "console_encoding", ""))
         if t.probe():
             return t
     except Exception:
@@ -222,7 +228,7 @@ def _try_ssh(h: Host) -> Optional[SSHTransport]:
 def open_transport(h: Host) -> Transport:
     """Return a working transport for an already-provisioned host (no cold-start)."""
     if h.transport == "local" or h.host in ("localhost", "127.0.0.1", "::1"):
-        t = LocalTransport(h.host)
+        t = LocalTransport(h.host, console_encoding=getattr(h, "console_encoding", ""))
         if t.probe():
             return t
 
@@ -294,6 +300,56 @@ def _ensure_fast_transfer(h: Host, transport: Transport, rep: ProvisionReport) -
             rep.actions.append("fast-transfer=chunked (OpenSSH install unconfirmed)")
     except Exception as e:  # noqa: BLE001
         rep.actions.append(f"fast-transfer=chunked (OpenSSH install failed: {e})")
+
+
+def _add_recommendations(rep: ProvisionReport) -> None:
+    """Attach structured next steps for a failed/partial provisioning run."""
+    acted = " ".join(rep.actions)
+    if rep.success:
+        if "fast-transfer=chunked" in acted:
+            rep.recommendations.append(
+                "File transfers use chunked WinRM (slow through a proxy/VPN). If large "
+                "uploads matter, run file_upload(channel='http') or allow SMB(445)/SSH(22).")
+        return
+    if rep.failed_step == "harden":
+        rep.recommendations.extend([
+            "HARDEN_PS failed: confirm the account can write "
+            "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System "
+            "and read it back; inspect actions/health in this report.",
+            "If UAC/policy blocks LocalAccountTokenFilterPolicy, run rdp_bootstrap() once "
+            "in an elevated console on the box, then re-run provision_host().",
+        ])
+    elif rep.failed_step == "principal":
+        rep.recommendations.extend([
+            "The transport connected but the principal check failed (not a full admin token). "
+            "Check username/password, local Administrators membership, and "
+            "LocalAccountTokenFilterPolicy=1 (enable_winrm()).",
+            "Run diagnose_host() and test_host() for the detailed identity/principal steps.",
+        ])
+    elif rep.failed_step == "transfer":
+        rep.recommendations.extend([
+            "The transport works but the transfer round-trip failed. Check free space/ACL on "
+            "C:\\ProgramData\\winrdp-mcp, Defender quarantine, or the health.steps "
+            "transfer detail; SMB/SFTP can be verified with test_host().",
+            "For large/blocked links use file_upload(channel='http') or fetch_url_to_file().",
+        ])
+    elif rep.failed_step == "transport":
+        if "wmi-bootstrap-unavailable" in acted:
+            rep.recommendations.append(
+                "SMB/USER reachable but impacket is missing for WMI cold-start: "
+                "pip install 'winrdp-mcp[bootstrap]' and re-run provision_host().")
+        else:
+            rep.recommendations.extend([
+                "Verify provider/security-group firewall allows 5985 (WinRM), 22 (SSH), or "
+                "445+135 (SMB/WMI) from the operator.",
+                "If you can RDP in, call rdp_bootstrap() and paste the command once into an "
+                "elevated PowerShell on the box; then re-run provision_host().",
+                "Run diagnose_host() to classify timeout/refused/credentials/NTLM-proxy issues.",
+            ])
+    elif rep.failed_step:
+        rep.recommendations.append(
+            f"Provisioning stopped at '{rep.failed_step}'; see steps/actions and run "
+            "test_host()/diagnose_host() for details.")
 
 
 def provision(h: Host, *, enable_ssh: bool = False, allow_wmi_bootstrap: bool = True,

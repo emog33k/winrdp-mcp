@@ -67,22 +67,7 @@ def register(mcp, ctx) -> None:
     @mcp.tool
     def task_status(name: str, host: Optional[str] = None, lines: int = 20,
                     max_bytes: int = 4000) -> dict:
-        """Check on a detached job — is it still running, did it succeed, what did it print.
-
-        This is the counterpart to `run_powershell(detach=True)` / `start_process(detach=True)`
-        / `schedule_command`: pass back the `task` name they returned and get the live state
-        plus the tail of its stdout/stderr logs in one call, instead of having to guess log
-        paths and tail_file them separately.
-
-        Returns {task, status, running, pids, state, last_run, exit_code, stdout, stderr,
-        stdout_log, stderr_log}. `status` is one of running | finished | not_yet_run |
-        finished_unregistered | not_found. `exit_code` is the process exit code of the last
-        completed run (null while it is still running); Task Scheduler's own 0x413xx
-        pseudo-results are reported as `task_result` instead of being mistaken for an exit
-        code. `stdout`/`stderr` are {bytes, tail[]} or null — the *_log keys hold the paths.
-
-        Stop it with task_stop(name); read more of a log with tail_file(stdout_log).
-        """
+        """Check a detached job (task name from detach/schedule_command): status, running, pids, state, last_run, exit_code, task_result, stdout/stderr tails and log paths. status: running|finished|not_yet_run|finished_unregistered|not_found. Stop with task_stop; read more with tail_file."""
         V.obj_name(name, "name")
         secure_marker = f"{REMOTE_SECURE}\\{name}"
         tmp_marker = f"{REMOTE_TMP}\\{name}"
@@ -113,6 +98,7 @@ def register(mcp, ctx) -> None:
         if isinstance(pids, int):  # ConvertTo-Json unwraps a single-element array
             pids = [pids]
         r["pids"] = pids
+        r.setdefault("job_id", name)
         rc = r.pop("last_result", None)
         running = r.get("state") == "Running" or bool(pids)
         r["running"] = running
@@ -141,10 +127,7 @@ def register(mcp, ctx) -> None:
 
     @mcp.tool
     def task_stop(name: str, host: Optional[str] = None, unregister: bool = True) -> dict:
-        """Stop a running scheduled task by name and kill its process tree — the clean way to
-        cancel a detached job (the `task` returned by run_powershell(detach=True) /
-        start_process). Also kills any powershell/child processes the task spawned from its
-        staged script, then (by default) unregisters the task. Returns what it stopped."""
+        """Stop a running scheduled task by name and kill its process tree — cancel a detached job from run_powershell/start_process. Also kills child processes from its staged script, then unregisters the task by default. Returns what was stopped."""
         V.obj_name(name, "name")
         # Detached/UI wrappers are staged in REMOTE_SECURE (new) or REMOTE_TMP (legacy); find
         # any live process whose command line references that script (the task's tree) and kill it.
@@ -183,12 +166,7 @@ def register(mcp, ctx) -> None:
                            display_name: Optional[str] = None, autostart: bool = True,
                            start_now: bool = True, timeout: int = 300,
                            mcp_ctx: Context | None = None) -> dict:
-        """Install a command as a resilient auto-restarting Windows service via NSSM.
-
-        Unlike a scheduled task, this keeps the command running and restarts it if it exits.
-        NSSM is downloaded to the tool cache on first use. `command` runs under cmd.exe so
-        any command line works. Runs elevated.
-        """
+        """Install a command as an auto-restarting Windows service via NSSM (downloaded on first use). command runs under cmd.exe. Runs elevated."""
         V.obj_name(name, "name")
         prog = Progress(mcp_ctx, 100)
         prog.report(15, f"installing service '{name}' via NSSM (downloads NSSM on first use)")

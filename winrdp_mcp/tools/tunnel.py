@@ -117,10 +117,7 @@ def register(mcp, ctx) -> None:
     @mcp.tool
     def port_forward(remote_port: int, host: Optional[str] = None, local_port: int = 0,
                      remote_host: str = "127.0.0.1") -> dict:
-        """Open an SSH local tunnel: operator 127.0.0.1:<local_port> → box's
-        <remote_host>:<remote_port>. Use it to reach a service bound to the box's loopback
-        (which WinRM-launched processes can't). local_port=0 picks a free port. Requires
-        OpenSSH on the box (provision installs it when SMB isn't available)."""
+        """Open an SSH local tunnel: operator 127.0.0.1:<local_port> -> box's remote_host:remote_port. local_port=0 picks a free port. Reaches services bound to the box loopback. Requires OpenSSH on the box."""
         h = ctx.resolve(host)
         try:
             t = _Tunnel(h.alias, h.host, h.username, h.password, remote_host, int(remote_port),

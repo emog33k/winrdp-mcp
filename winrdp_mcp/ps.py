@@ -8,8 +8,11 @@ where an array is expected.
 from __future__ import annotations
 
 import base64
+import codecs
 import html
 import json
+import locale
+import os
 import re
 from typing import Any
 
@@ -48,6 +51,58 @@ def split_ps_streams(stdout: str, stderr: str) -> tuple[str, str]:
     if extra:
         stdout = ((stdout.rstrip("\r\n") + "\n") if (stdout and stdout.strip()) else "") + "\n".join(extra) + "\n"
     return stdout, new_stderr
+
+
+def decode_console(data: bytes, encoding: str = "") -> str:
+    """Decode bytes from a remote console/command without crashing on a codepage mismatch.
+
+    UTF-8 is preferred (our PowerShell prologue sets Console.OutputEncoding to UTF-8), then a
+    UTF-16 BOM, then an explicit ``encoding`` / ``WINRDP_CONSOLE_ENCODING``, then the
+    operator locale + common Windows OEM/ANSI codepages. Never raises: the final fallback
+    is UTF-8 with replacement so a stray byte can't turn a whole tool call into a traceback.
+    """
+    if not data:
+        return ""
+    if data.startswith(codecs.BOM_UTF8):
+        return data[len(codecs.BOM_UTF8):].decode("utf-8", "replace")
+    if data.startswith(codecs.BOM_UTF16_LE):
+        return data[len(codecs.BOM_UTF16_LE):].decode("utf-16-le", "replace")
+    if data.startswith(codecs.BOM_UTF16_BE):
+        return data[len(codecs.BOM_UTF16_BE):].decode("utf-16-be", "replace")
+    enc = (encoding or os.environ.get("WINRDP_CONSOLE_ENCODING", "")).strip()
+    if enc and enc.lower() not in ("auto", "utf-8", "utf8"):
+        try:
+            return data.decode(enc, "replace")
+        except LookupError:
+            pass
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    candidates: list[str] = []
+    pref = locale.getpreferredencoding(False)
+    if pref:
+        candidates.append(pref)
+    env_fb = os.environ.get("WINRDP_CONSOLE_ENCODING_FALLBACKS", "")
+    if env_fb.strip():
+        candidates.extend(p.strip() for p in env_fb.split(",") if p.strip())
+    candidates.extend(["cp866", "cp1251", "cp1252", "latin-1"])
+    for cand in candidates:
+        try:
+            return data.decode(cand)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return data.decode("utf-8", "replace")
+
+
+def cap_output(text: str, limit: int) -> tuple[str, bool, int]:
+    """Server-side output cap. Returns (text, truncated, byte_length). limit<=0 = unlimited."""
+    raw = text or ""
+    nbytes = len(raw.encode("utf-8", "replace"))
+    if limit <= 0 or len(raw) <= limit:
+        return raw, False, nbytes
+    return (raw[:limit] + f"\n... [truncated {len(raw) - limit} chars; "
+                          "pass max_output=0 for the full output]", True, nbytes)
 
 
 def encode_command(script: str) -> str:

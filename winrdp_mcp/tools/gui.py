@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from .. import ps
+from .. import elevation, ps
 from ..models import ExecResult
 
 try:  # rich image return for record_screen when available
@@ -245,14 +245,7 @@ def register(mcp, ctx) -> None:
     @mcp.tool
     def gui_script(script: str, host: Optional[str] = None, timeout: int = 180,
                    session_id: Optional[int] = None) -> ExecResult:
-        """Run a PowerShell block in the interactive session with GUI helpers pre-loaded —
-        the one-call way to do a multi-step GUI sequence without paying per-action latency.
-
-        Pre-loaded: System.Windows.Forms (SendKeys), the [WinRDPMouse] class
-        (SetCursorPos + mouse_event with LDOWN/LUP/RDOWN/RUP/MDOWN/MUP consts), and
-        UIAutomationClient/Types. Your script's last expression is returned as text.
-        `session_id` picks a session on a multi-session host.
-        """
+        """Run a PowerShell block in the interactive session with GUI helpers preloaded (System.Windows.Forms, [WinRDPMouse] with LDOWN/LUP/RDOWN/RUP/MDOWN/MUP, UIAutomationClient/Types). The last expression is returned as text. session_id picks a multi-session host session."""
         preload = (
             "Add-Type -AssemblyName System.Windows.Forms,UIAutomationClient,UIAutomationTypes;"
             + _MOUSE_TYPE
@@ -302,10 +295,7 @@ def register(mcp, ctx) -> None:
     # ------------------------------------------------------------------ OCR / vision-lite
     @mcp.tool
     def ocr_screen(host: Optional[str] = None, session_id: Optional[int] = None) -> dict:
-        """Read text off the live desktop via the built-in Windows OCR engine (Win10+).
-        Returns the full text plus per-word screen coordinates (center x/y + bounding box).
-        Pairs with mouse_click / find_and_click. `session_id` picks a session on a
-        multi-session host. (Claude can also just read a screenshot.)"""
+        """OCR the live desktop via the built-in Windows OCR engine: full text plus per-word screen coordinates (center x/y + bounding box). Pairs with mouse_click/find_and_click. session_id optional."""
         body = _CAPTURE + _OCR + (
             "$result=@{text=$ocr.Text;words=@($words)}"
         )
@@ -333,15 +323,74 @@ def register(mcp, ctx) -> None:
         )
         return _json_as_user(body, host, timeout=120, session_id=session_id)
 
+    # ------------------------------------------------------------------ launch / shell execute
+    @mcp.tool
+    def launch_as_user(path: str, args: str = "", cwd: str = "", host: Optional[str] = None,
+                       mode: str = "process", verb: str = "open", wait: bool = False,
+                       timeout: int = 30, hidden: bool = False,
+                       session_id: Optional[int] = None,
+                       env: Optional[dict] = None) -> dict:
+        """Launch a program/file in the interactive RDP desktop session. mode process (Start-Process directly), shell (Start-Process -Verb, like Explorer Open), explorer (/select path). wait=True waits timeout and returns exit_code; env adds process variables; session_id optional. Returns pid and exit info."""
+        if mode not in ("process", "shell", "explorer"):
+            return {"error": "mode must be process|shell|explorer"}
+        if hidden and mode == "explorer":
+            hidden = False
+        if mode == "explorer":
+            sel = '/select,"' + path.replace('"', '') + '"'
+            start = (f"$p=Start-Process -FilePath 'explorer.exe' "
+                     f"-ArgumentList {ps.ps_string(sel)} -PassThru")
+        else:
+            start = f"$p=Start-Process -FilePath {ps.ps_string(path)}"
+            if mode == "shell":
+                start += f" -Verb {ps.ps_string(verb or 'open')}"
+            if args:
+                start += f" -ArgumentList {ps.ps_string(args)}"
+            if cwd:
+                start += f" -WorkingDirectory {ps.ps_string(cwd)}"
+            if hidden:
+                start += " -WindowStyle Hidden"
+            start += " -PassThru"
+        ms = max(0, int(timeout * 1000))
+        if wait:
+            body = (start + f";$__ex=$p.WaitForExit({ms});"
+                    "$__code=if($__ex){$p.ExitCode}else{$null};"
+                    "$result=@{launched=$true;pid=$p.Id;mode=" + ps.ps_string(mode) +
+                    ";path=" + ps.ps_string(path) + ";waited=$true;exited=[bool]$__ex;"
+                    "exit_code=$__code;still_running=(-not [bool]$__ex)}")
+        else:
+            body = (start + ";$result=@{launched=$true;pid=$p.Id;mode=" +
+                    ps.ps_string(mode) + ";path=" + ps.ps_string(path) +
+                    ";waited=$false;exited=$false;exit_code=$null;still_running=$true}")
+        t = ctx.transport_for(host)
+        try:
+            r = elevation.run_in_user_session(
+                t, ps.wrap_json(body), timeout=max(int(timeout), 15) + 20,
+                session_id=session_id, env=env)
+            data = ps.parse_json(r.stdout)
+            if not isinstance(data, dict):
+                data = {"raw": data}
+            if "error" in data:
+                data.setdefault("stderr", r.stderr)
+                data.setdefault("rc", r.rc)
+            return data
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "launched": False, "path": path, "mode": mode,
+                    "error": f"{type(e).__name__}: {e}"}
+
+    @mcp.tool
+    def shell_execute(path: str, args: str = "", cwd: str = "", host: Optional[str] = None,
+                      verb: str = "open", wait: bool = False, timeout: int = 30,
+                      session_id: Optional[int] = None,
+                      env: Optional[dict] = None) -> dict:
+        """Open a file/URL/program in the interactive session like Explorer (ShellExecute); delegates to launch_as_user(mode='shell'). UAC prompts are not clickable — use run_powershell(elevated=True) for admin work."""
+        return launch_as_user(path, args=args, cwd=cwd, host=host, mode="shell", verb=verb,
+                              wait=wait, timeout=timeout, session_id=session_id, env=env)
+
     # ------------------------------------------------------------------ record
     @mcp.tool
     def record_screen(host: Optional[str] = None, seconds: int = 5, fps: int = 4,
                       max_width: int = 960, session_id: Optional[int] = None):
-        """Record the desktop for a few seconds and return it as an animated GIF.
-
-        Requires a connected interactive session. Frames are downscaled to `max_width` and
-        the GIF is shipped base64 over WinRM, so keep it short (a long/large recording can
-        exceed transport limits). `session_id` picks a session on a multi-session host."""
+        """Record the desktop for a few seconds and return an animated GIF. Requires a connected session. Frames are downscaled to max_width and shipped base64 over WinRM, so keep it short. session_id optional."""
         frames = max(1, min(int(seconds) * max(1, int(fps)), 60))
         delay_ms = int(1000 / max(1, int(fps)))
         cs = max(1, delay_ms // 10)

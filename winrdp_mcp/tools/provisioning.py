@@ -17,12 +17,7 @@ def register(mcp, ctx) -> None:
     # ------------------------------------------------------------------ tooling
     @mcp.tool
     def stage_tool(source: str, name: Optional[str] = None, host: Optional[str] = None) -> dict:
-        """Pull a helper tool onto a box on demand.
-
-        source: a preset ('psexec','handle','procdump','autoruns','tcpview','pslist',
-        'accesschk','sigcheck'), an http(s) URL (downloaded on the box), or a local file
-        path on the operator machine (uploaded). Lands in C:\\ProgramData\\winrdp-mcp\\tools.
-        """
+        """Pull a helper tool onto a box on demand: preset (psexec, handle, procdump, autoruns, tcpview, pslist, accesschk, sigcheck), http(s) URL downloaded on the box, or local file uploaded. Lands in C:/ProgramData/winrdp-mcp/tools."""
         return tooling.stage_tool(ctx.transport_for(host), source, name)
 
     @mcp.tool
@@ -48,12 +43,11 @@ def register(mcp, ctx) -> None:
     # ------------------------------------------------------------------ elevation / UAC
     @mcp.tool
     def run_elevated(script: str, host: Optional[str] = None, run_as: str = "SYSTEM",
-                     timeout: int = 300) -> ExecResult:
-        """Run PowerShell with a full elevated token via a one-shot Scheduled Task.
-        run_as 'SYSTEM' (default) needs no password. This is the real UAC bypass path used
-        when a normal WinRM/SSH logon would otherwise get a filtered token."""
+                     timeout: int = 300, kill_on_timeout: bool = False) -> ExecResult:
+        """Run PowerShell with a full token via a one-shot Scheduled Task. run_as SYSTEM (default) needs no password. Always uses a Scheduled Task (unlike run_powershell(elevated=True), which runs directly if the session already has a full token). On timeout the task remains for task_status/task_stop unless kill_on_timeout=True."""
         t = ctx.transport_for(host)
-        r = elevation.run_elevated(t, script, run_as=run_as, timeout=timeout)
+        r = elevation.run_elevated(t, script, run_as=run_as, timeout=timeout,
+                                   kill_on_timeout=kill_on_timeout)
         return {"stdout": r.stdout, "stderr": r.stderr, "rc": r.rc}
 
     @mcp.tool
@@ -76,12 +70,7 @@ def register(mcp, ctx) -> None:
 
     @mcp.tool
     def enable_winrm(host: Optional[str] = None, basic: bool = False) -> dict:
-        """(Re)run the WinRM enablement script on a box through the current transport.
-
-        basic=True also turns on Basic auth + AllowUnencrypted — needed when the OPERATOR
-        side is behind a proxy/VPN that breaks connection-oriented NTLM (rotating proxy etc.).
-        Then register the host with winrm_auth='basic'. Security tradeoff: over HTTP the
-        password travels near-cleartext — scope WinRM to your operator IP at the firewall."""
+        """Re-run the WinRM enablement script through the current transport. basic=True also enables Basic auth + AllowUnencrypted for proxies that break NTLM; register with winrm_auth='basic'. Security: scope WinRM at the firewall to the operator IP."""
         r = ctx.exec_ps(enable_winrm_script(basic), host=host, timeout=180)
         return {"ok": "WINRDP_WINRM_ENABLED" in r.stdout,
                 "basic_enabled": (basic and "WINRDP_BASIC_ENABLED" in r.stdout),
@@ -89,36 +78,52 @@ def register(mcp, ctx) -> None:
 
     @mcp.tool
     def enable_ssh(host: Optional[str] = None, mcp_ctx: Context | None = None) -> dict:
-        """Install and start the Windows OpenSSH server on a box, open the firewall, and
-        set PowerShell as the default SSH shell."""
+        """Install and start Windows OpenSSH server, open the firewall, and set PowerShell as the default SSH shell. On failure returns diagnostics (access/token filtering, Windows Update/WSUS source, sshd problems) and next steps. Needs an Administrator account or provision_host()."""
         prog = Progress(mcp_ctx, 100)
         prog.report(10, "installing & starting OpenSSH server (download + feature install)")
         r = ctx.exec_ps(ENABLE_SSH_PS, host=host, elevated=True, timeout=300)
         prog.report(100, "OpenSSH step finished")
-        return {"ok": "WINRDP_SSH_ENABLED" in r.stdout, "stdout": r.stdout, "stderr": r.stderr}
+        ok = "WINRDP_SSH_ENABLED" in r.stdout
+        out = {"ok": ok, "stdout": r.stdout, "stderr": r.stderr, "rc": r.rc}
+        if not ok:
+            low = ((r.stderr or "") + "\n" + (r.stdout or "")).lower()
+            diags: list[str] = []
+            steps: list[str] = []
+            if ("access is denied" in low or "0x80070005" in low
+                    or "access denied" in low):
+                diags.append("Access is denied during OpenSSH install/service setup")
+                steps.append("Verify the registered account is a local Administrator "
+                             "(the Scheduled Task runs as SYSTEM, but a non-admin account "
+                             "cannot register it). Check with test_host() / list_users().")
+                steps.append("If this is a non-builtin local admin box, ensure "
+                             "LocalAccountTokenFilterPolicy=1 (provision_host() / "
+                             "enable_winrm() hardens this) and re-run enable_ssh().")
+            if ("0x800f0954" in low or "0x800f0906" in low or "0x8024" in low
+                    or "wsus" in low or "windows update" in low or "source files" in low
+                    or "cannot find" in low):
+                diags.append("Add-WindowsCapability could not reach Windows Update/WSUS "
+                             "for OpenSSH.Server")
+                steps.append("Allow the box to reach Windows Update (or configure a "
+                             "feature-on-demand source), or install OpenSSH from the "
+                             "optional-capability/MSI offline, then run provision_host() "
+                             "again. SMB/TCP 445 or WinRM chunked transfer still works.")
+            if "sshd" in low and ("cannot find" in low or "not found" in low or "failed" in low):
+                diags.append("OpenSSH server service is missing or failed to start")
+                steps.append("Check 'Get-WindowsCapability -Online -Name OpenSSH.Server*' "
+                             "and 'Get-Service sshd' on the box via run_powershell().")
+            if not diags:
+                diags.append("OpenSSH enable script exited without WINRDP_SSH_ENABLED")
+            steps.append("Run diagnose_host() and test_host() for the full transport/"
+                         "session matrix; the stderr/stdout above shows the exact cmdlet error.")
+            out["diagnostics"] = diags
+            out["hint"] = steps[0]
+            out["next_steps"] = steps
+        return out
 
     @mcp.tool
     def rdp_bootstrap(host: Optional[str] = None, open_rdp: bool = True,
                       enable_basic: bool = False) -> dict:
-        """Last-resort bootstrap for a box where ONLY RDP (3389) is reachable — no WinRM, SSH,
-        or SMB — so there is no remote channel to run the enable script for you.
-
-        This makes the one manual step nearly one-click: it copies the enable-WinRM command to
-        THIS (operator) machine's clipboard and, if open_rdp, launches mstsc with the saved
-        credentials (clipboard redirection is on). You then just paste it once on the box:
-
-          1. In the RDP session: right-click Start -> 'Terminal (Admin)' / 'Windows PowerShell (Admin)'.
-          2. Paste (Ctrl+V) and press Enter. It prints WINRDP_WINRM_ENABLED when done.
-          3. Back here: re-run provision_host() — WinRM is now up and everything auto-detects.
-
-        Why a manual step at all: RDP is an interactive display protocol, not a remote-exec API,
-        so with every management port closed the controller cannot execute anything itself. Open
-        5985 (WinRM) or 22 (SSH) inbound at your provider firewall to make provisioning fully
-        automatic next time.
-
-        enable_basic=True makes the pasted command also turn on Basic auth — use it when your
-        OPERATOR machine is behind a proxy/VPN that breaks NTLM (rotating proxy etc.); then
-        register the host with winrm_auth='basic'."""
+        """Last-resort bootstrap when only RDP 3389 is reachable: copies the enable-WinRM command to the operator clipboard and (if open_rdp) launches mstsc with saved credentials. Paste it once in an elevated box terminal, then re-run provision_host(). enable_basic=True also enables WinRM Basic auth for proxies that break NTLM."""
         h = ctx.resolve(host)
         line = bootstrap_oneliner(h, basic=enable_basic)
         copied = False
@@ -158,14 +163,7 @@ def register(mcp, ctx) -> None:
     def deploy_ui_agent(host: Optional[str] = None, port: int = 8765,
                         auth_key: Optional[str] = None, bind: str = "127.0.0.1",
                         mcp_ctx: Context | None = None) -> dict:
-        """Deploy the interactive-desktop UI agent (winremote-mcp) onto a box for
-        click/type/OCR-level control, and start it as an HTTP MCP endpoint.
-
-        By default the agent binds to 127.0.0.1 (loopback) — reach it from your machine with
-        port_forward(remote_port=port). To bind it to a public interface (bind='0.0.0.0') you
-        MUST pass an auth_key, otherwise it would be an unauthenticated remote desktop-control
-        endpoint. Requires Python + pip on the box.
-        """
+        """Deploy the interactive-desktop UI agent (winremote-mcp) and start its HTTP MCP endpoint. Defaults to 127.0.0.1; reach it with port_forward(remote_port=port). Binding 0.0.0.0 requires auth_key (otherwise unauthenticated desktop control). Requires Python + pip on the box."""
         if auth_key:
             V.token(auth_key, "auth_key")
         loopback = bind in ("127.0.0.1", "localhost", "::1")

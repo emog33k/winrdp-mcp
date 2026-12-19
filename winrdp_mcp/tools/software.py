@@ -20,14 +20,7 @@ def register(mcp, ctx) -> None:
         timeout: int = 1200,
         mcp_ctx: Context | None = None,
     ) -> dict:
-        """Install a program on a box.
-
-        Provide `name` (a winget id or Chocolatey package, e.g. 'Google.Chrome' or
-        'googlechrome') and it uses winget or choco (manager='auto' prefers winget then
-        choco). Or provide `url` to a .msi/.exe installer; it downloads and runs it
-        silently (MSI uses /qn; EXE uses silent_args). Installs run detached (scheduled
-        task) so a mid-install WinRM disconnect on a small/busy box doesn't fail them.
-        """
+        """Install software via winget/choco (manager auto prefers winget) when given name, or download and silently run url (.msi uses /qn; .exe uses silent_args). installs run as a detached scheduled task so a WinRM disconnect doesn't fail them."""
         p = Progress(mcp_ctx, 100)
         if url:
             p.report(10, f"downloading and running installer from {url}")
