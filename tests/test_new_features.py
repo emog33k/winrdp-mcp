@@ -569,6 +569,6 @@ def test_env_chunked_upload_writes_base64_text_not_raw_bytes():
     assert all("AppendAllText" in s for s, _ in env_calls[1:])
     assert not any("WriteAllBytes" in s or "FromBase64String" in s for s, _ in env_calls)
     joined = "".join(e["WINRDP_UPLOAD_B64"] for _, e in env_calls)
-    assert base64.b64decode(joined) == gzip.compress(data)
+    assert base64.b64decode(joined) == gzip.compress(data, mtime=0)
     assert any("FromBase64String((Get-Content" in s for s in ps_calls)
     assert all(s.startswith("$ErrorActionPreference='Stop';") for s in ps_calls)
