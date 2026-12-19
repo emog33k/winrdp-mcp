@@ -134,11 +134,58 @@ def test_open_transport_passes_proxy_and_auto_fallback(monkeypatch):
     monkeypatch.setattr(provisioning, "WinRMTransport", _FakeWinRMTransport)
     monkeypatch.setattr(provisioning, "port_open", lambda *a, **k: False)
     h = Host(alias="a", host="10.0.0.5", username="u", password="p", transport="winrm",
-             winrm_auth="auto", proxy="socks5h://127.0.0.1:7897")
+             winrm_auth="auto", use_ssl=True, proxy="socks5h://127.0.0.1:7897")
     t = provisioning.open_transport(h)
     assert t is not None
     assert [a["auth"] for a in _FakeWinRMTransport.attempts] == ["ntlm", "basic"]
     assert all(a.get("proxy") == "socks5h://127.0.0.1:7897" for a in _FakeWinRMTransport.attempts)
+
+
+def test_auto_auth_never_falls_back_to_basic_over_plain_http(monkeypatch):
+    _FakeWinRMTransport.attempts = []
+    monkeypatch.setattr(provisioning, "WinRMTransport", _FakeWinRMTransport)
+    monkeypatch.setenv("WINRDP_AUTO_FALLBACK_BASIC", "1")
+    h = Host(alias="a", host="10.0.0.5", username="u", password="p", transport="winrm",
+             winrm_auth="ntlm", proxy="socks5h://127.0.0.1:7897")
+    assert provisioning._try_winrm(h, False) is None
+    assert [a["auth"] for a in _FakeWinRMTransport.attempts] == ["ntlm"]
+    _FakeWinRMTransport.attempts = []
+    h2 = Host(alias="a", host="10.0.0.5", username="u", password="p", transport="winrm",
+              winrm_auth="auto", proxy="socks5h://127.0.0.1:7897")
+    assert provisioning._try_winrm(h2, False) is None
+    assert [a["auth"] for a in _FakeWinRMTransport.attempts] == ["ntlm"]
+
+
+def test_diagnose_auto_never_probes_basic_over_plain_http(monkeypatch):
+    tried: list[str] = []
+    monkeypatch.setattr(diagnostics, "_www_authenticate", lambda *a, **k: "Basic")
+    monkeypatch.setattr(diagnostics, "port_open", lambda *a, **k: False)
+    monkeypatch.setattr(diagnostics, "_try_winrm_auth", lambda h, auth, timeout=15.0: (
+        tried.append(auth) or {"auth": auth, "ok": False, "kind": "credentials-rejected"}))
+    monkeypatch.setattr(diagnostics, "SSHTransport", _FakeSSHClass)
+    h = Host(alias="a", host="box", username="u", password="p", winrm_auth="auto")
+    diagnostics.diagnose(h)
+    assert tried == ["ntlm"]
+
+
+def test_proxy_credentials_are_encrypted_redacted_and_registered(tmp_path, monkeypatch):
+    from winrdp_mcp import log
+    from winrdp_mcp.vault import Vault
+
+    monkeypatch.setenv("WINRDP_HOME", str(tmp_path))
+    url = "socks5h://alice:SuperSecretProxy@127.0.0.1:7897"
+    v = Vault()
+    v.add(Host(alias="px", host="10.0.0.1", proxy=url))
+    raw = (tmp_path / "inventory.json").read_text(encoding="utf-8")
+    assert "SuperSecretProxy" not in raw and "alice" not in raw
+    assert "proxy_enc" in raw
+    v2 = Vault()
+    assert v2.get("px").proxy == url
+    red = v2.get("px").redacted()["proxy"]
+    assert "SuperSecretProxy" not in red and red == "socks5h://***@127.0.0.1:7897"
+    assert proxy_mod.redact_proxy_url(url) == "socks5h://***@127.0.0.1:7897"
+    assert "SuperSecretProxy" not in log.redact(f"proxy error {url}")
+    v2.remove("px")
 
 
 def test_open_transport_keeps_explicit_auth(monkeypatch):

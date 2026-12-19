@@ -60,7 +60,7 @@ def _try_winrm_auth(h: Host, auth: str, timeout: float = 15.0,
         r = s.run_ps("$env:COMPUTERNAME")
         out = {"auth": auth, "ok": r.status_code == 0}
         if proxy is not None:
-            out["proxy"] = proxy
+            out["proxy"] = proxy_mod.redact_proxy_url(proxy)
         if r.status_code == 0:
             out["computername"] = r.std_out.decode(errors="replace").strip()
         else:
@@ -81,7 +81,7 @@ def _try_winrm_auth(h: Host, auth: str, timeout: float = 15.0,
             kind = "error"
         out = {"auth": auth, "ok": False, "kind": kind, "error": msg[:200]}
         if proxy is not None:
-            out["proxy"] = proxy
+            out["proxy"] = proxy_mod.redact_proxy_url(proxy)
         return out
 
 
@@ -120,7 +120,8 @@ def diagnose(h: Host) -> dict:
 
     # 3) What auth schemes does the WinRM listener advertise?
     proxy_cand = proxy_mod.proxy_candidate(getattr(h, "proxy", ""), h.host)
-    rep["proxy_candidate"] = proxy_cand
+    safe_proxy = proxy_mod.redact_proxy_url(proxy_cand) if proxy_cand else None
+    rep["proxy_candidate"] = safe_proxy
     offered = _www_authenticate(h.host, h.winrm_port)
     if (not offered or str(offered).startswith("(no response")) and proxy_cand:
         offered = _www_authenticate(h.host, h.winrm_port, proxy=proxy_cand)
@@ -136,8 +137,8 @@ def diagnose(h: Host) -> dict:
     primary = "ntlm" if configured_auth == "auto" else configured_auth
     order = [primary]
     if configured_auth == "auto":
-        # auto explicitly opts into Basic fallback
-        order = ["ntlm", "basic"]
+        # auto opts into Basic fallback only over HTTPS; never probe Basic over plain HTTP.
+        order = ["ntlm"] + (["basic"] if h.use_ssl else [])
     else:
         for a in ("ntlm", "basic"):
             if a == primary:
@@ -162,7 +163,8 @@ def diagnose(h: Host) -> dict:
             if res.get("ok"):
                 winrm_ok = True
                 working = {"transport": "winrm", "auth": auth,
-                           "proxy": px if px is not None else "direct"}
+                           "proxy": (proxy_mod.redact_proxy_url(px) if px is not None
+                                     else "direct")}
                 break
         if winrm_ok:
             break

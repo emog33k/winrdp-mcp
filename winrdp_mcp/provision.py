@@ -204,12 +204,14 @@ def _try_winrm(h: Host, use_ssl: bool) -> Optional[WinRMTransport]:
     configured = (h.winrm_auth or "ntlm")
     auths = [configured]
     if configured.lower() == "auto":
-        # Explicit opt-in: try NTLM first, then Basic when the box offers it.
-        auths = ["ntlm", "basic"]
-    elif (configured.lower() == "ntlm"
+        # Explicit opt-in: try NTLM first, then Basic only over HTTPS. Falling back to
+        # Basic over plain HTTP would send the password in near-cleartext; an operator who
+        # really needs that must set winrm_auth='basic' explicitly (with the warning).
+        auths = ["ntlm"] + (["basic"] if use_ssl else [])
+    elif (configured.lower() == "ntlm" and use_ssl
           and config.env_bool("WINRDP_AUTO_FALLBACK_BASIC", False)
           and proxy_mod.proxy_candidate(getattr(h, "proxy", ""), h.host)):
-        # Operator-network proxy detected and the operator opted into fallback.
+        # Operator-network proxy detected, HTTPS opted into, and fallback explicitly enabled.
         auths = ["ntlm", "basic"]
     for auth in auths:
         t = None
@@ -228,8 +230,6 @@ def _try_winrm(h: Host, use_ssl: bool) -> Optional[WinRMTransport]:
                 if auth != configured:
                     _log.warning("winrm %s: auth '%s' failed; using '%s' fallback",
                                  h.host, configured, auth)
-                    if configured.lower() == "auto":
-                        h.winrm_auth = auth
                 return t
         except Exception:  # noqa: BLE001 — try the next auth/explicit fallback
             pass

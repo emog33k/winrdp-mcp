@@ -29,6 +29,7 @@ from __future__ import annotations
 import os
 import socket
 from typing import Optional
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from . import log
 
@@ -165,3 +166,51 @@ def requests_proxies(proxy_url: Optional[str]) -> Optional[dict]:
     if not proxy_url or proxy_url in (_LEGACY, "none", "direct"):
         return None
     return {"http": proxy_url, "https": proxy_url}
+
+
+def _split_userinfo(value: str):
+    """Return (scheme, userinfo, hostport, path, query, fragment) or None."""
+    if not value or "://" not in value:
+        return None
+    try:
+        p = urlsplit(value)
+        netloc = p.netloc
+        if "@" not in netloc:
+            return None
+        userinfo, hostport = netloc.rsplit("@", 1)
+        return p.scheme, userinfo, hostport, p.path, p.query, p.fragment
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def proxy_secrets(value: str) -> list[str]:
+    """Userinfo components from a proxy URL that should be registered as log secrets."""
+    parts = _split_userinfo(str(value or ""))
+    if not parts:
+        return []
+    userinfo = parts[1]
+    user, _, password = userinfo.partition(":")
+    out = []
+    for raw in (user, password):
+        if not raw:
+            continue
+        out.append(raw)
+        dec = unquote(raw)
+        if dec != raw:
+            out.append(dec)
+    return [s for s in out if len(s) >= 3]
+
+
+def has_proxy_credentials(value: str) -> bool:
+    return bool(_split_userinfo(str(value or "")))
+
+
+def redact_proxy_url(value: Optional[str]) -> Optional[str]:
+    """Mask ``user:pass@`` in a proxy URL before it goes into logs/reports/inventory views."""
+    if not isinstance(value, str) or not value:
+        return value
+    parts = _split_userinfo(value)
+    if not parts:
+        return value
+    scheme, _userinfo, hostport, path, query, fragment = parts
+    return urlunsplit((scheme, f"***@{hostport}", path, query, fragment))

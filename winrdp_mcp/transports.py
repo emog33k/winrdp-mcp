@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from . import config, log, ps
+from . import proxy as proxy_mod
 from .config import REMOTE_TMP
 
 _log = log.get("transport")
@@ -351,7 +352,7 @@ class WinRMTransport(Transport):
             proxy=self._proxy,
         )
         _log.debug("winrm session -> %s (%s auth, proxy=%s)",
-                   self._endpoint, self._auth, self._proxy)
+                   self._endpoint, self._auth, proxy_mod.redact_proxy_url(self._proxy))
 
     @staticmethod
     def _is_recoverable(exc: Exception) -> bool:

@@ -21,6 +21,7 @@ from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from . import config, log
+from . import proxy as proxy_mod
 
 # scrypt work factor for passphrase -> key derivation (n=2^15, r=8, p=1 ≈ 32 MiB).
 _SCRYPT_N = 2 ** 15
@@ -102,6 +103,7 @@ class Host:
     def redacted(self) -> dict:
         d = asdict(self)
         d["password"] = "***" if self.password else ""
+        d["proxy"] = proxy_mod.redact_proxy_url(self.proxy) or ""
         return d
 
 
@@ -174,14 +176,22 @@ class Vault:
         self._hosts = {}
         for item in raw.get("hosts", []):
             enc = item.pop("password_enc", "")
+            proxy_enc = item.pop("proxy_enc", "")
             h = Host(**{k: v for k, v in item.items() if k in Host.__dataclass_fields__})
             if enc:
                 try:
                     h.password = self._fernet.decrypt(enc.encode()).decode("utf-8")
                 except InvalidToken:
                     h.password = ""
+            if proxy_enc:
+                try:
+                    h.proxy = self._fernet.decrypt(proxy_enc.encode()).decode("utf-8")
+                except InvalidToken:
+                    h.proxy = ""
             if h.password:
                 log.register_secret(h.password)  # scrub it from any log line, exact match
+            for sec in proxy_mod.proxy_secrets(h.proxy):
+                log.register_secret(sec)
             self._hosts[h.alias] = h
 
     def save(self) -> None:
@@ -191,6 +201,13 @@ class Vault:
                 d = asdict(h)
                 pw = d.pop("password", "")
                 d["password_enc"] = self._fernet.encrypt(pw.encode("utf-8")).decode() if pw else ""
+                px = d.pop("proxy", "")
+                # Proxy URLs may carry user:pass credentials — encrypt those at rest too.
+                if px and proxy_mod.has_proxy_credentials(px):
+                    d["proxy"] = ""
+                    d["proxy_enc"] = self._fernet.encrypt(px.encode("utf-8")).decode()
+                else:
+                    d["proxy"] = px
                 hosts.append(d)
             payload = {"active": self._active, "hosts": hosts}
             path = config.inventory_path()
@@ -206,6 +223,8 @@ class Vault:
         with self._lock:
             if host.password:
                 log.register_secret(host.password)
+            for sec in proxy_mod.proxy_secrets(host.proxy):
+                log.register_secret(sec)
             self._hosts[host.alias] = host
             if make_active or self._active is None:
                 self._active = host.alias
