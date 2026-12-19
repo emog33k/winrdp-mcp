@@ -65,6 +65,7 @@ READONLY = {
     "health_report", "whoami_priv", "failed_logons", "list_open_ports",
     "list_toolsets", "diagnose_host", "task_status", "defender_events",
     "baseline_diff", "baseline_list", "cleanup_preview", "session_list",
+    "audit_log_tail",
 }
 
 # Destructive tools: delete data, kill processes, cut access, or reboot. Clients should
@@ -110,7 +111,7 @@ CLOSED_WORLD = {
     "defender_exclusion_add", "defender_exclusions_set", "baseline_save",
     "baseline_diff", "baseline_list", "baseline_restore", "monitor_process",
     "transport_reset", "cleanup_preview", "cleanup_apply", "session_list",
-    "session_open", "session_close", "session_run",
+    "session_open", "session_close", "session_run", "audit_log_tail",
 }
 
 # Acronyms that should stay upper-cased in the human-readable display title.
@@ -153,27 +154,17 @@ def _csv_env(key: str) -> set[str]:
 _audit_lock = threading.Lock()
 
 
-def _audit_write(tool: str, host, ok: bool, ms: float, error: str | None) -> None:
-    """Append one JSONL record per tool call. Args are NOT logged (they can hold secrets)."""
-    line = {
-        "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "tool": tool,
-        "host": str(host) if host else None,
-        "ok": ok,
-        "duration_ms": round(ms, 1),
-        "error": log.redact(error) if error else None,
-    }
-    try:
-        with _audit_lock:
-            with open(config.data_dir() / "audit.log", "a", encoding="utf-8") as f:
-                f.write(json.dumps(line, ensure_ascii=False) + "\n")
-    except Exception as e:  # noqa: BLE001 — auditing must never break a tool call
-        _log.debug("audit write failed: %s", e)
+def _audit_write(tool: str, host, ok: bool, ms: float, error: str | None,
+                 args=None, summary: dict | None = None) -> None:
+    """Append one redacted JSONL record per tool call (delegates to winrdp_mcp.audit)."""
+    from . import audit
+    audit.record(tool, host, ok, ms, error, args=args, summary=summary)
 
 
 def _install_audit_middleware(mcp: FastMCP) -> None:
     """Per-call audit log (JSONL under the data dir). WINRDP_AUDIT_LOG=0 disables it."""
-    if os.environ.get("WINRDP_AUDIT_LOG", "").strip().lower() in ("0", "false", "off", "no"):
+    from . import audit
+    if not audit.enabled():
         return
     try:
         from fastmcp.server.middleware import Middleware
@@ -187,14 +178,20 @@ def _install_audit_middleware(mcp: FastMCP) -> None:
             args = getattr(context.message, "arguments", None) or {}
             host = args.get("host") if isinstance(args, dict) else None
             started = time.time()
-            ok, err = True, None
+            ok, err, result = True, None, None
             try:
-                return await call_next(context)
+                result = await call_next(context)
+                return result
             except Exception as e:
                 ok, err = False, f"{type(e).__name__}: {e}"
                 raise
             finally:
-                _audit_write(name, host, ok, (time.time() - started) * 1000, err)
+                try:
+                    summary = audit.summarize_result(result)
+                except Exception:  # noqa: BLE001
+                    summary = {}
+                _audit_write(name, host, ok, (time.time() - started) * 1000, err,
+                             args=args, summary=summary)
 
     mcp.add_middleware(Audit())
     _log.info("per-call audit log enabled (%s)", config.data_dir() / "audit.log")

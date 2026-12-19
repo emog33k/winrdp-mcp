@@ -43,6 +43,12 @@ def register(mcp, ctx) -> None:
         }
         return json.dumps(data, indent=2)
 
+    @mcp.resource("winrdp://audit/recent")
+    def audit_recent() -> str:
+        """The 20 most recent local MCP action audit entries (redacted JSONL tail)."""
+        from . import audit
+        return json.dumps(audit.tail(20), indent=2, ensure_ascii=False)
+
     @mcp.resource("winrdp://host/{alias}/info")
     def host_info(alias: str) -> str:
         """A compact live summary of one box (OS, build, CPU/RAM, disks, uptime)."""

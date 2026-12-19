@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from .. import ps
+from .. import audit, ps
 
 
 def register(mcp, ctx) -> None:
@@ -109,6 +109,16 @@ def register(mcp, ctx) -> None:
             "source_ip=$d['IpAddress'];logon_type=$d['LogonType'];workstation=$d['WorkstationName']}})"
         )
         return ps.as_list(ctx.exec_json(body, host=host, timeout=120))
+
+    @mcp.tool
+    def audit_log_tail(limit: int = 50, tool: str = "", host: Optional[str] = None,
+                       query: str = "") -> dict:
+        """Tail/search the local append-only MCP action audit log (JSONL, redacted args, rotated). Filters: tool (exact name), host alias, query (substring). Returns path, enabled, count and the last matching entries (oldest→newest)."""
+        if not (1 <= int(limit) <= 1000):
+            return {"error": "limit must be between 1 and 1000"}
+        entries = audit.tail(int(limit), tool=tool, host=host or "", query=query)
+        return {"path": str(audit.path()), "enabled": audit.enabled(),
+                "count": len(entries), "entries": entries}
 
     @mcp.tool
     def list_open_ports(host: Optional[str] = None, top: int = 100) -> list:
