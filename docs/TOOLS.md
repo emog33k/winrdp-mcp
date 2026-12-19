@@ -262,12 +262,12 @@ One-shot script execution: the runtime is located, installed on demand if missin
 #### `run_python` — mutating
 Run inline Python code **on a remote box** — never on the operator machine. `host` names a registered box; omitting it targets the *active* host (`use_host`), so `host=None` still means remote. To execute on the operator machine, register it once with `add_host("local", "localhost", transport="local")` and pass `host="local"`. The result carries `host` (the box it ran on) and `python` (the interpreter path that ran it), so you can always tell where it executed.
 
-`pip` installs packages first (on the box); `ensure_python=True` auto-installs Python (winget) if missing; `elevated`/`as_user` for full-token / interactive-desktop execution; `kill_on_timeout=True` kills the remote python process when `timeout` expires instead of leaving it running.
+`pip` installs packages first (on the box); `ensure_python=True` auto-installs Python (winget) if missing; `elevated`/`as_user` for full-token / interactive-desktop execution; `kill_on_timeout=True` kills the remote python process when `timeout` expires instead of leaving it running. `detach=True` launches the job fire-and-forget in a Scheduled Task (as SYSTEM; not compatible with `as_user`), returns `task` + `stdout_log`/`stderr_log`, and survives the MCP client disconnecting — check with `task_status(task)`, cancel with `task_stop(task)`, read logs with `tail_file`. On POSIX it starts under `nohup` and returns the `pid`/logs.
 ```python
 run_python(code: str, host: Optional[str] = None, args: str = "", pip: str = "",
            ensure_python: bool = True, elevated: bool = False, as_user: bool = False,
            session_id: Optional[int] = None, timeout: int = 600,
-           kill_on_timeout: bool = False)
+           kill_on_timeout: bool = False, detach: bool = False)
 ```
 
 #### `run_python_file` — mutating
@@ -276,7 +276,7 @@ Upload a `.py` file from the operator machine and run it on a box. Only the file
 run_python_file(local_path: str, host: Optional[str] = None, args: str = "",
                 pip: str = "", elevated: bool = False,
                 session_id: Optional[int] = None, timeout: int = 600,
-                kill_on_timeout: bool = False)
+                kill_on_timeout: bool = False, detach: bool = False)
 ```
 
 #### `pip_install` — mutating

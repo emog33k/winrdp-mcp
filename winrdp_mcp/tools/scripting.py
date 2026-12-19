@@ -71,6 +71,7 @@ def register(mcp, ctx) -> None:
         session_id: Optional[int] = None,
         timeout: int = 600,
         kill_on_timeout: bool = False,
+        detach: bool = False,
     ) -> dict:
         """Run inline Python code ON A REMOTE BOX and return its output.
 
@@ -90,8 +91,17 @@ def register(mcp, ctx) -> None:
         host, `elevated=True` prefixes `sudo -n`; `as_user`/`kill_on_timeout` are Windows-only.
         `kill_on_timeout`: kill the remote python process when `timeout` expires — by
         default a timeout only abandons the call and the script keeps running on the box.
-        Returns {host, python, stdout, stderr, rc}.
+        `detach=True`: launch fire-and-forget in a Scheduled Task (Windows) so the job
+        survives the MCP call/client disconnect; returns {detached, task, stdout_log,
+        stderr_log, ...}. Check it with task_status(task), stop its whole process tree with
+        task_stop(task), and read logs with tail_file. Detach runs as SYSTEM (like
+        run_powershell(detach=True)) and is not compatible with as_user=True. On a POSIX
+        SSH host it starts under nohup and returns {detached, pid, stdout_log, stderr_log}.
+        Returns {host, python, stdout, stderr, rc} for the synchronous path.
         """
+        if as_user and detach:
+            raise ValueError("as_user=True is not supported with detach=True; detached jobs "
+                             "run via a SYSTEM Scheduled Task (use task_stop to cancel)")
         alias = ctx.resolve(host).alias
         t = ctx.transport_for(host)
         posix = _is_posix(t)
@@ -114,6 +124,24 @@ def register(mcp, ctx) -> None:
             runner = f"{shlex.quote(py)} {shlex.quote(remote)} {args}".strip()
             if elevated:
                 runner = "sudo -n " + runner
+            if detach:
+                out_log = remote + ".out"
+                err_log = remote + ".err"
+                inner = (
+                    f"{runner} > {shlex.quote(out_log)} 2> {shlex.quote(err_log)}; "
+                    f"rm -f {shlex.quote(remote)}"
+                )
+                launch = f"nohup sh -c {shlex.quote(inner)} >/dev/null 2>&1 & echo $!"
+                r = t.run_sh(launch, timeout=30)
+                r.raise_for_status("launch detached python")
+                pid = ((r.stdout or "").strip().splitlines() or [""])[-1].strip() or None
+                return {
+                    "detached": True, "host": alias, "python": py, "pid": pid,
+                    "stdout_log": out_log, "stderr_log": err_log,
+                    "note": ("running in the background under nohup; read stdout_log/"
+                             "stderr_log with tail_file. POSIX has no Scheduled Task, so "
+                             "task_status/task_stop are Windows-only — use the pid."),
+                }
             try:
                 r = t.run_sh(runner, timeout=timeout)
                 return {"host": alias, "python": py, "stdout": r.stdout, "stderr": r.stderr,
@@ -129,6 +157,27 @@ def register(mcp, ctx) -> None:
         remote = _rid("py")
         t.run_ps(ps.ensure_remote_dirs())
         t.upload(code.encode("utf-8"), remote)
+        if detach:
+            # run_detached wraps this script in a Scheduled Task running as SYSTEM; the
+            # wrapper redirects stdout/stderr to .out/.err files. Delete the staged .py
+            # after the run (finally), and exit with Python's rc so task_status reports it.
+            script = (
+                "$__rc=0;try{"
+                f"& {ps.ps_string(py)} {ps.ps_string(remote)} {args};"
+                "$__rc=$LASTEXITCODE;if($null -eq $__rc){$__rc=0}"
+                "}finally{"
+                f"Remove-Item -LiteralPath {ps.ps_string(remote)} -Force -ErrorAction SilentlyContinue"
+                "};exit $__rc"
+            )
+            res = ctx.run_detached(script, host=host)
+            out = dict(res) if isinstance(res, dict) else {"raw": res}
+            out.setdefault("detached", True)
+            out.update({"host": alias, "python": py})
+            base_note = out.get("note") or ""
+            out["note"] = ((base_note + " ") if base_note else "") + (
+                "Detached Python runs as SYSTEM; check it with task_status(task) and stop its "
+                "process tree with task_stop(task).")
+            return out
         cmd = f'& {ps.ps_string(py)} {ps.ps_string(remote)} {args}'.strip()
         try:
             r = ctx.exec_ps(cmd, host=host, elevated=elevated, as_user=as_user,
@@ -143,7 +192,7 @@ def register(mcp, ctx) -> None:
     def run_python_file(local_path: str, host: Optional[str] = None, args: str = "",
                         pip: str = "", elevated: bool = False,
                         session_id: Optional[int] = None, timeout: int = 600,
-                        kill_on_timeout: bool = False) -> dict:
+                        kill_on_timeout: bool = False, detach: bool = False) -> dict:
         """Upload a .py file from the operator machine and run it ON A REMOTE BOX (the one
         named by `host`, or the active host). Only the file is read locally; execution is
         remote — see run_python for the host semantics."""
@@ -151,7 +200,7 @@ def register(mcp, ctx) -> None:
             code = f.read()
         return run_python(code, host=host, args=args, pip=pip, elevated=elevated,
                           session_id=session_id, timeout=timeout,
-                          kill_on_timeout=kill_on_timeout)
+                          kill_on_timeout=kill_on_timeout, detach=detach)
 
     @mcp.tool
     def pip_install(packages: str, host: Optional[str] = None, timeout: int = 600,
