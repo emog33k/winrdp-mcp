@@ -1,0 +1,203 @@
+"""Proxy-aware WinRM transport, auto-fallback, reconnect and diagnostics."""
+
+from __future__ import annotations
+
+import json
+import sys
+import types
+
+import pytest
+
+from winrdp_mcp import diagnostics, transports
+from winrdp_mcp import provision as provisioning
+from winrdp_mcp import proxy as proxy_mod
+from winrdp_mcp.context import Context
+from winrdp_mcp.tools import hosts
+from winrdp_mcp.vault import Host, Vault
+
+
+class _FakeMCP:
+    def __init__(self):
+        self.fns = {}
+
+    def tool(self, fn):
+        self.fns[fn.__name__] = fn
+        return fn
+
+
+# ------------------------------------------------------------------ host field
+def test_host_proxy_roundtrips_and_old_inventory_loads(tmp_path, monkeypatch):
+    monkeypatch.setenv("WINRDP_HOME", str(tmp_path))
+    # legacy inventory without a proxy key still loads
+    inv = tmp_path / "inventory.json"
+    inv.write_text(json.dumps({"active": "old", "hosts": [
+        {"alias": "old", "host": "10.0.0.1", "username": "u"}
+    ]}), encoding="utf-8")
+    v = Vault()
+    assert v.get("old").proxy == ""
+    v.add(Host(alias="new", host="10.0.0.2", proxy="socks5h://127.0.0.1:7897"))
+    v2 = Vault()
+    assert v2.get("new").proxy == "socks5h://127.0.0.1:7897"
+
+
+def test_add_host_accepts_proxy_and_lists_it():
+    ctx = Context()
+    m = _FakeMCP()
+    hosts.register(m, ctx)
+    try:
+        m.fns["add_host"]("_px_host", "10.0.0.9", proxy="socks5h://127.0.0.1:7897")
+        listed = m.fns["list_hosts"]()
+        row = next(h for h in listed["hosts"] if h["alias"] == "_px_host")
+        assert row["proxy"] == "socks5h://127.0.0.1:7897"
+    finally:
+        ctx.vault.remove("_px_host")
+        ctx.close()
+
+
+# ------------------------------------------------------------------ resolution
+def test_resolve_proxy_explicit_and_direct(monkeypatch):
+    monkeypatch.delenv("WINRDP_PROXY", raising=False)
+    assert proxy_mod.resolve_proxy("socks5h://127.0.0.1:7897", "10.0.0.1") == "socks5h://127.0.0.1:7897"
+    assert proxy_mod.resolve_proxy("socks5://127.0.0.1:7897", "10.0.0.1") == "socks5h://127.0.0.1:7897"
+    assert proxy_mod.resolve_proxy("7897", "10.0.0.1") == "socks5h://127.0.0.1:7897"
+    assert proxy_mod.resolve_proxy("direct", "10.0.0.1") is None
+    assert proxy_mod.resolve_proxy("none", "10.0.0.1") is None
+    # legacy default lets pywinrm read env proxies as before
+    assert proxy_mod.resolve_proxy("", "10.0.0.1") == "legacy_requests"
+
+
+def test_resolve_proxy_env_fallback_and_localhost_bypass(monkeypatch):
+    monkeypatch.setenv("WINRDP_PROXY", "socks5h://127.0.0.1:7897")
+    assert proxy_mod.resolve_proxy("", "10.0.0.1") == "socks5h://127.0.0.1:7897"
+    # localhost targets bypass the proxy
+    assert proxy_mod.resolve_proxy("", "127.0.0.1") in ("legacy_requests", None)
+    assert proxy_mod.resolve_proxy("socks5h://127.0.0.1:7897", "localhost") == "legacy_requests"
+
+
+def test_resolve_proxy_auto_respects_env_then_probes(monkeypatch):
+    monkeypatch.delenv("HTTP_PROXY", raising=False)
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    monkeypatch.delenv("ALL_PROXY", raising=False)
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+    assert proxy_mod.resolve_proxy("auto", "10.0.0.1") == "http://127.0.0.1:7890"
+    # no env -> probe common local ports
+    monkeypatch.delenv("HTTP_PROXY")
+    monkeypatch.setattr(proxy_mod, "_port_open", lambda host, port, timeout=0.2: port == 7897)
+    assert proxy_mod.resolve_proxy("auto", "10.0.0.1") == "socks5h://127.0.0.1:7897"
+    monkeypatch.setattr(proxy_mod, "_port_open", lambda *a, **k: False)
+    assert proxy_mod.resolve_proxy("auto", "10.0.0.1") is None
+
+
+# ------------------------------------------------------------------ transport
+def test_winrm_transport_passes_proxy_to_session(monkeypatch):
+    captured = {}
+
+    class FakeSession:
+        def __init__(self, endpoint, auth, transport, server_cert_validation,
+                     operation_timeout_sec, read_timeout_sec, proxy=None):
+            captured["proxy"] = proxy
+            self.protocol = types.SimpleNamespace(
+                operation_timeout_sec=0,
+                transport=types.SimpleNamespace(read_timeout_sec=0))
+
+    mod = types.ModuleType("winrm")
+    mod.Session = FakeSession
+    monkeypatch.setitem(sys.modules, "winrm", mod)
+    t = transports.WinRMTransport("10.0.0.1", "u", "p", proxy="socks5h://127.0.0.1:7897")
+    try:
+        assert captured["proxy"] == "socks5h://127.0.0.1:7897"
+    finally:
+        t.close()
+
+
+class _FakeWinRMTransport:
+    attempts: list = []
+
+    def __init__(self, host, username, password, **kw):
+        self.host = host
+        self.kw = kw
+        self.name = "winrm"
+        self._ok = False
+        if kw.get("auth") == "basic":
+            self._ok = True
+        _FakeWinRMTransport.attempts.append(kw)
+
+    def probe(self):
+        return self._ok
+
+    def close(self):
+        pass
+
+
+def test_open_transport_passes_proxy_and_auto_fallback(monkeypatch):
+    _FakeWinRMTransport.attempts = []
+    monkeypatch.setattr(provisioning, "WinRMTransport", _FakeWinRMTransport)
+    monkeypatch.setattr(provisioning, "port_open", lambda *a, **k: False)
+    h = Host(alias="a", host="10.0.0.5", username="u", password="p", transport="winrm",
+             winrm_auth="auto", proxy="socks5h://127.0.0.1:7897")
+    t = provisioning.open_transport(h)
+    assert t is not None
+    assert [a["auth"] for a in _FakeWinRMTransport.attempts] == ["ntlm", "basic"]
+    assert all(a.get("proxy") == "socks5h://127.0.0.1:7897" for a in _FakeWinRMTransport.attempts)
+
+
+def test_open_transport_keeps_explicit_auth(monkeypatch):
+    _FakeWinRMTransport.attempts = []
+    monkeypatch.setattr(provisioning, "WinRMTransport", _FakeWinRMTransport)
+    monkeypatch.setattr(provisioning, "port_open", lambda *a, **k: False)
+    h = Host(alias="a", host="10.0.0.5", username="u", password="p", transport="winrm",
+             winrm_auth="ntlm", proxy="socks5h://127.0.0.1:7897")
+    with pytest.raises(transports.TransportError):
+        provisioning.open_transport(h)
+    assert {a["auth"] for a in _FakeWinRMTransport.attempts} == {"ntlm"}
+
+
+def test_transport_reset_invalidates_cached_transport():
+    ctx = Context()
+    m = _FakeMCP()
+    hosts.register(m, ctx)
+    try:
+        ctx.vault.add(Host(alias="_rst_host", host="localhost", transport="local"))
+        t = ctx.transport_for("_rst_host")
+        assert ctx.transport_for("_rst_host") is t
+        r = m.fns["transport_reset"](host="_rst_host")
+        assert r["reset"] == ["_rst_host"]
+        assert ctx.transport_for("_rst_host") is not t
+    finally:
+        ctx.vault.remove("_rst_host")
+        ctx.close()
+
+
+# ------------------------------------------------------------------ diagnostics
+def test_diagnose_tests_direct_proxy_and_reports_working(monkeypatch):
+    calls = []
+
+    def fake_try(h, auth, timeout=15.0, proxy=None):
+        calls.append((auth, proxy))
+        ok = auth == "ntlm" and proxy == "socks5h://127.0.0.1:7897"
+        return {"auth": auth, "ok": ok, **({"proxy": proxy} if proxy else {})}
+
+    monkeypatch.setattr(diagnostics, "_www_authenticate", lambda *a, **k: "Negotiate, Basic")
+    monkeypatch.setattr(diagnostics, "port_open", lambda *a, **k: False)
+    monkeypatch.setattr(diagnostics, "_try_winrm_auth", fake_try)
+    monkeypatch.setattr(diagnostics, "SSHTransport", _FakeSSHClass)
+    h = Host(alias="a", host="10.0.0.1", username="u", password="p",
+             winrm_auth="ntlm", proxy="socks5h://127.0.0.1:7897")
+    rep = diagnostics.diagnose(h)
+    assert ("ntlm", None) in calls
+    assert ("ntlm", "socks5h://127.0.0.1:7897") in calls
+    assert rep["working"] == {"transport": "winrm", "auth": "ntlm",
+                              "proxy": "socks5h://127.0.0.1:7897"}
+    assert "socks5h://127.0.0.1:7897" in " ".join(rep["recommendations"])
+    assert rep["proxy_candidate"] == "socks5h://127.0.0.1:7897"
+
+
+class _FakeSSHClass:
+    def __init__(self, *a, **k):
+        pass
+
+    def probe(self):
+        return False
+
+    def close(self):
+        pass

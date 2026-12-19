@@ -89,7 +89,7 @@ IDEMPOTENT = {
     "rdp_allow_multiple_sessions", "grant_acl", "take_own", "make_dir",
     "defender_exclusion_add", "defender_realtime", "file_delete", "remove_host",
     "enable_toolset", "disable_toolset", "defender_exclusion_remove",
-    "defender_exclusions_set", "baseline_restore",
+    "defender_exclusions_set", "baseline_restore", "transport_reset",
 }
 
 # Tools whose reach stays inside the target box (no internet/third-party endpoints) are a
@@ -108,6 +108,7 @@ CLOSED_WORLD = {
     "list_staged_tools", "list_windows", "task_status", "defender_events",
     "defender_exclusion_add", "defender_exclusions_set", "baseline_save",
     "baseline_diff", "baseline_list", "baseline_restore", "monitor_process",
+    "transport_reset",
 }
 
 # Acronyms that should stay upper-cased in the human-readable display title.

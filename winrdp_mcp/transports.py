@@ -311,6 +311,7 @@ class WinRMTransport(Transport):
         cert_validation: str = "ignore",
         ssh_host_key_policy: str = "auto",
         console_encoding: str = "",
+        proxy: Optional[str] = "legacy_requests",
     ) -> None:
         self.host = host
         self._console_encoding = console_encoding
@@ -321,6 +322,9 @@ class WinRMTransport(Transport):
         self._user = f"{domain}\\{username}" if domain else username
         self._password = password
         self._auth = auth
+        # pywinrm's proxy argument: "legacy_requests" (default/env), a URL, or None
+        # (direct/no proxy). Resolved by winrdp_mcp.proxy from the host's proxy field.
+        self._proxy = proxy
         self._cert_validation = cert_validation
         self._ssh_host_key_policy = ssh_host_key_policy
         self._fchan = None  # lazy fast file channel: None=untried, False=none, else (kind,obj)
@@ -344,8 +348,10 @@ class WinRMTransport(Transport):
             server_cert_validation=self._cert_validation,
             operation_timeout_sec=WINRM_OP_TIMEOUT,
             read_timeout_sec=WINRM_READ_TIMEOUT,
+            proxy=self._proxy,
         )
-        _log.debug("winrm session -> %s (%s auth)", self._endpoint, self._auth)
+        _log.debug("winrm session -> %s (%s auth, proxy=%s)",
+                   self._endpoint, self._auth, self._proxy)
 
     @staticmethod
     def _is_recoverable(exc: Exception) -> bool:

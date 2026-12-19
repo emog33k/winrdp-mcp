@@ -19,7 +19,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
-from . import config, health, ps
+from . import config, health, log, ps
+from . import proxy as proxy_mod
 from .transports import (
     LocalTransport,
     SMBFiles,
@@ -195,21 +196,48 @@ def _scan(host: str) -> dict:
     }
 
 
+_log = log.get("provision")
+
+
 def _try_winrm(h: Host, use_ssl: bool) -> Optional[WinRMTransport]:
-    try:
-        t = WinRMTransport(
-            h.host, h.username, h.password,
-            use_ssl=use_ssl,
-            port=h.winrm_https_port if use_ssl else h.winrm_port,
-            auth=h.winrm_auth, domain=h.domain,
-            cert_validation=getattr(h, "winrm_cert_validation", "ignore"),
-            ssh_host_key_policy=getattr(h, "ssh_host_key_policy", "auto"),
-            console_encoding=getattr(h, "console_encoding", ""),
-        )
-        if t.probe():
-            return t
-    except Exception:
-        pass
+    proxy = proxy_mod.resolve_proxy(getattr(h, "proxy", ""), h.host)
+    configured = (h.winrm_auth or "ntlm")
+    auths = [configured]
+    if configured.lower() == "auto":
+        # Explicit opt-in: try NTLM first, then Basic when the box offers it.
+        auths = ["ntlm", "basic"]
+    elif (configured.lower() == "ntlm"
+          and config.env_bool("WINRDP_AUTO_FALLBACK_BASIC", False)
+          and proxy_mod.proxy_candidate(getattr(h, "proxy", ""), h.host)):
+        # Operator-network proxy detected and the operator opted into fallback.
+        auths = ["ntlm", "basic"]
+    for auth in auths:
+        t = None
+        try:
+            t = WinRMTransport(
+                h.host, h.username, h.password,
+                use_ssl=use_ssl,
+                port=h.winrm_https_port if use_ssl else h.winrm_port,
+                auth=auth, domain=h.domain,
+                cert_validation=getattr(h, "winrm_cert_validation", "ignore"),
+                ssh_host_key_policy=getattr(h, "ssh_host_key_policy", "auto"),
+                console_encoding=getattr(h, "console_encoding", ""),
+                proxy=proxy,
+            )
+            if t.probe():
+                if auth != configured:
+                    _log.warning("winrm %s: auth '%s' failed; using '%s' fallback",
+                                 h.host, configured, auth)
+                    if configured.lower() == "auto":
+                        h.winrm_auth = auth
+                return t
+        except Exception:  # noqa: BLE001 — try the next auth/explicit fallback
+            pass
+        if t is not None:
+            try:
+                t.close()
+            except Exception:  # noqa: BLE001
+                pass
     return None
 
 

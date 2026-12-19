@@ -76,7 +76,11 @@ class Host:
     winrm_port: int = config.WINRM_HTTP_PORT
     winrm_https_port: int = config.WINRM_HTTPS_PORT
     use_ssl: bool = False
-    winrm_auth: str = "ntlm"  # ntlm | basic | credssp | kerberos
+    winrm_auth: str = "ntlm"  # ntlm | basic | auto | credssp | kerberos
+    # Optional operator-side proxy for WinRM/HTTP calls: "" = WINRDP_PROXY env or
+    # legacy env handling; "auto" = detect env/common local SOCKS5 ports;
+    # "direct"/"none" = bypass; or an explicit URL (socks5h://127.0.0.1:7897).
+    proxy: str = ""
     ssh_port: int = config.SSH_PORT
     rdp_port: int = config.RDP_PORT
     # transport security posture (see transports.py):
