@@ -77,7 +77,7 @@ DESTRUCTIVE = {
     "install_rdp_wrapper", "uac_set", "rdp_connect_to_console", "rdp_set_port",
     "unpersist_service", "task_stop", "defender_exclusion_remove",
     "defender_quarantine_restore", "defender_history_clear",
-    "baseline_restore", "defender_exclusions_set", "cleanup_apply",
+    "baseline_restore", "defender_exclusions_set", "cleanup_apply", "run_experiment",
 }
 
 # Idempotent writers: converge the box to a desired state, so re-running with the same

@@ -185,6 +185,12 @@ def test_proxy_credentials_are_encrypted_redacted_and_registered(tmp_path, monke
     assert "SuperSecretProxy" not in red and red == "socks5h://***@127.0.0.1:7897"
     assert proxy_mod.redact_proxy_url(url) == "socks5h://***@127.0.0.1:7897"
     assert "SuperSecretProxy" not in log.redact(f"proxy error {url}")
+    # scheme-less userinfo is still detected/redacted/masked structurally in logs
+    bare = "alice:SuperSecretProxy@127.0.0.1:7897"
+    assert proxy_mod.has_proxy_credentials(bare) is True
+    assert "SuperSecretProxy" in proxy_mod.proxy_secrets(bare)
+    assert proxy_mod.redact_proxy_url(bare) == "socks5h://***@127.0.0.1:7897"
+    assert "SuperSecretProxy" not in log.redact(f"bare {bare}")
     v2.remove("px")
 
 

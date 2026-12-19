@@ -24,6 +24,8 @@ _REDACT_PATTERNS = [
     re.compile(r"(/RP\s+\")[^\"]*(\")", re.IGNORECASE),
     re.compile(r"(password[=:\s]+)\S+", re.IGNORECASE),
     re.compile(r"(ConvertTo-SecureString\s+')[^']*(')", re.IGNORECASE),
+    # proxy URLs may carry user:pass in the authority — mask it structurally
+    re.compile(r"(://)[^/\s@]+(@)"),
 ]
 
 

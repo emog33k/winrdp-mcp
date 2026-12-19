@@ -44,26 +44,51 @@ _PROTECTED_DIRS = (
 )
 
 
+_BAD_PATH_CHARS = set('*?[]"<>|')
+
+
 def _norm_win_path(path: str) -> str:
-    s = str(path or "").strip()
-    if not s:
+    """Strict canonical Windows path, or '' if the path is unsafe/ambiguous.
+
+    Rejects UNC/device/rooted-relative prefixes, alternate data streams, wildcard and
+    control characters, any '.'/'..' component, trailing dots/spaces per component (Win32
+    strips them, which could alias a protected directory), and 8.3 '~' short names.
+    """
+    s = str(path or "")
+    if not s or "\x00" in s:
+        return ""
+    s = s.strip()
+    if not s or s.startswith(("\\", "/")):
         return ""
     s = s.replace("/", "\\")
-    return ntpath.normpath(s)
+    if not re.match(r"^[A-Za-z]:\\", s):
+        return ""
+    rest = s[3:]
+    if not rest:
+        return ""
+    for comp in rest.split("\\"):
+        if comp == "":
+            continue
+        if comp in (".", ".."):
+            return ""
+        if comp != comp.rstrip(" ."):
+            return ""
+        if ":" in comp or "~" in comp:
+            return ""
+        if any(ch in _BAD_PATH_CHARS or ord(ch) < 32 for ch in comp):
+            return ""
+    p = ntpath.normpath(s)
+    if not re.match(r"^[A-Za-z]:\\[^\\]", p):
+        return ""
+    return p
 
 
 def is_protected_path(path: str) -> bool:
-    """True for drive roots, UNC shares, relative paths, and Windows/Program Files."""
+    """True for unsafe paths (see _norm_win_path) and OS/Program Files/root locations."""
     p = _norm_win_path(path)
     if not p:
         return True
-    if p.startswith("\\\\"):
-        return True
     low = p.casefold()
-    if re.fullmatch(r"[a-z]:\\?", low):
-        return True
-    if not re.match(r"^[a-z]:\\", low):
-        return True
     if low in ("c:\\programdata", "c:\\users"):
         return True
     if low.startswith("c:\\programdata\\microsoft"):
@@ -186,6 +211,31 @@ def _empty_artifacts() -> dict:
     return {k: [] for k in _EMPTY_ARTIFACT_KINDS}
 
 
+def _valid_artifact_name(value, *, no_sep: bool = False) -> bool:
+    s = str(value or "").strip()
+    if not s or len(s) > 256:
+        return False
+    if s != str(value or ""):  # leading/trailing whitespace is ambiguous
+        return False
+    if any(ord(c) < 32 or c in "*?[]\"'" for c in s):
+        return False
+    if no_sep and ("\\" in s or "/" in s):
+        return False
+    return True
+
+
+def _clean_name(value) -> str:
+    return str(value).strip()
+
+
+def _valid_task_path(value: str) -> bool:
+    if not value or not value.startswith("\\") or len(value) > 512:
+        return False
+    if ".." in value or any(ord(c) < 32 or c in "*?[]\"'" for c in value):
+        return False
+    return True
+
+
 def _dedup(items: list[dict], key_fields: tuple[str, ...]) -> list[dict]:
     seen, out = set(), []
     for item in items:
@@ -217,19 +267,23 @@ def _normalize_artifacts(art: dict) -> tuple[dict, list[dict]]:
     temp_dirs = _unique_paths(temp_dirs)
     tasks, firewall_rules, services, run_keys, processes = [], [], [], [], []
     for t in art.get("tasks") or []:
-        if isinstance(t, dict) and t.get("name"):
-            tasks.append({"name": str(t["name"]), "path": str(t.get("path") or "\\")})
+        if isinstance(t, dict) and _valid_artifact_name(t.get("name")):
+            tpath = str(t.get("path") or "\\").strip()
+            if not _valid_task_path(tpath):
+                continue
+            tasks.append({"name": _clean_name(t["name"]), "path": tpath})
     for f in art.get("firewall_rules") or []:
-        if isinstance(f, dict) and f.get("name"):
-            firewall_rules.append({"name": str(f["name"])})
+        if isinstance(f, dict) and _valid_artifact_name(f.get("name")):
+            firewall_rules.append({"name": _clean_name(f["name"])})
     for s in art.get("services") or []:
-        if isinstance(s, dict) and s.get("name"):
-            services.append({"name": str(s["name"])})
+        if isinstance(s, dict) and _valid_artifact_name(s.get("name"), no_sep=True):
+            services.append({"name": _clean_name(s["name"])})
     for k in art.get("run_keys") or []:
-        if isinstance(k, dict) and k.get("location") and k.get("name"):
+        if isinstance(k, dict) and k.get("location") and _valid_artifact_name(k.get("name")):
             if str(k["location"]).casefold() not in _RUN_KEY_ALLOWED:
                 continue
-            run_keys.append({"location": str(k["location"]), "name": str(k["name"])})
+            run_keys.append({"location": str(k["location"]),
+                             "name": _clean_name(k["name"])})
     for p in art.get("processes") or []:
         if not isinstance(p, dict) or p.get("pid") is None:
             continue
@@ -319,15 +373,17 @@ foreach($k in @($spec.run_keys)){
   }catch{$res.errors+=@{kind='run_key';target=$k.name;error=$_.Exception.Message}}
 };
 foreach($f in @($spec.firewall_rules)){
-  try{$ex=$null -ne (Get-NetFirewallRule -Name $f.name -ErrorAction SilentlyContinue);
-    if($ex){Remove-NetFirewallRule -Name $f.name -ErrorAction Stop};
+  try{$rule=@(Get-NetFirewallRule -ErrorAction SilentlyContinue|Where-Object{$_.Name -ceq $f.name}|Select-Object -First 1);
+    $ex=$rule.Count -gt 0;
+    if($ex){Remove-NetFirewallRule -Name $rule[0].Name -ErrorAction Stop};
     $res.firewall_rules+=@{name=$f.name;existed=[bool]$ex;changed=[bool]$ex}
   }catch{$res.errors+=@{kind='firewall_rule';target=$f.name;error=$_.Exception.Message}}
 };
 foreach($s in @($spec.services)){
-  try{$svc=Get-Service -Name $s.name -ErrorAction SilentlyContinue;$ex=$null -ne $svc;
-    if($ex){Stop-Service -Name $s.name -Force -ErrorAction SilentlyContinue;
-      & sc.exe delete $s.name | Out-Null; $ok=($LASTEXITCODE -eq 0)}
+  try{$svc=@(Get-Service -ErrorAction SilentlyContinue|Where-Object{$_.Name -ceq $s.name}|Select-Object -First 1);
+    $ex=$svc.Count -gt 0;
+    if($ex){Stop-Service -Name $svc[0].Name -Force -ErrorAction SilentlyContinue;
+      & sc.exe delete $svc[0].Name | Out-Null; $ok=($LASTEXITCODE -eq 0)}
     else{$ok=$true};
     $res.services+=@{name=$s.name;existed=[bool]$ex;changed=[bool]($ex -and $ok)}
   }catch{$res.errors+=@{kind='service';target=$s.name;error=$_.Exception.Message}}
@@ -531,6 +587,10 @@ def register(mcp, ctx) -> None:
             return {"ok": False, "error": "wait_timeout must be between 1 and 3600 seconds"}
         if not (0.1 <= float(poll_interval) <= 60):
             return {"ok": False, "error": "poll_interval must be between 0.1 and 60 seconds"}
+        if not (0 <= int(max_depth) <= 64):
+            return {"ok": False, "error": "max_depth must be between 0 and 64"}
+        if not (1 <= int(max_files) <= 100000):
+            return {"ok": False, "error": "max_files must be between 1 and 100000"}
         if elevated and as_user:
             return {"ok": False, "error": "elevated=True and as_user=True are mutually exclusive"}
         if session_id is not None and not as_user:

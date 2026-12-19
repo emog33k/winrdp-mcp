@@ -115,12 +115,12 @@ def detect_proxy(target_host: str = "") -> Optional[str]:
         return _LEGACY
     env = _env_proxy_url()
     if env:
-        return env
+        return _register_proxy_secrets(env)
     for port in COMMON_SOCKS_PORTS:
         if _port_open("127.0.0.1", port):
             url = f"socks5h://127.0.0.1:{port}"
             _log.info("auto-detected local SOCKS5 proxy at %s", url)
-            return url
+            return _register_proxy_secrets(url)
     return None
 
 
@@ -141,7 +141,7 @@ def resolve_proxy(host_proxy: str = "", target_host: str = "") -> Optional[str]:
     if low == "auto":
         return detect_proxy(target_host)
     if raw:
-        return normalize_proxy(raw)
+        return _register_proxy_secrets(normalize_proxy(raw))
     env = (os.environ.get("WINRDP_PROXY") or "").strip()
     if env:
         elow = env.lower()
@@ -149,7 +149,7 @@ def resolve_proxy(host_proxy: str = "", target_host: str = "") -> Optional[str]:
             return None
         if elow == "auto":
             return detect_proxy(target_host)
-        return normalize_proxy(env)
+        return _register_proxy_secrets(normalize_proxy(env))
     return _LEGACY
 
 
@@ -169,11 +169,19 @@ def requests_proxies(proxy_url: Optional[str]) -> Optional[dict]:
 
 
 def _split_userinfo(value: str):
-    """Return (scheme, userinfo, hostport, path, query, fragment) or None."""
-    if not value or "://" not in value:
+    """Return (scheme, userinfo, hostport, path, query, fragment) or None.
+
+    Detection runs on the normalized form so a bare ``user:pass@host:port`` cannot slip
+    past credential encryption/redaction just because it lacks a scheme.
+    """
+    raw = str(value or "").strip()
+    if not raw or raw == _LEGACY or raw.lower() in _DIRECT_VALUES or raw.lower() == "auto":
+        return None
+    form = raw if "://" in raw else (normalize_proxy(raw) or "")
+    if not form or "://" not in form:
         return None
     try:
-        p = urlsplit(value)
+        p = urlsplit(form)
         netloc = p.netloc
         if "@" not in netloc:
             return None
@@ -185,7 +193,7 @@ def _split_userinfo(value: str):
 
 def proxy_secrets(value: str) -> list[str]:
     """Userinfo components from a proxy URL that should be registered as log secrets."""
-    parts = _split_userinfo(str(value or ""))
+    parts = _split_userinfo(value)
     if not parts:
         return []
     userinfo = parts[1]
@@ -198,11 +206,11 @@ def proxy_secrets(value: str) -> list[str]:
         dec = unquote(raw)
         if dec != raw:
             out.append(dec)
-    return [s for s in out if len(s) >= 3]
+    return out
 
 
 def has_proxy_credentials(value: str) -> bool:
-    return bool(_split_userinfo(str(value or "")))
+    return bool(_split_userinfo(value))
 
 
 def redact_proxy_url(value: Optional[str]) -> Optional[str]:
@@ -214,3 +222,10 @@ def redact_proxy_url(value: Optional[str]) -> Optional[str]:
         return value
     scheme, _userinfo, hostport, path, query, fragment = parts
     return urlunsplit((scheme, f"***@{hostport}", path, query, fragment))
+
+
+def _register_proxy_secrets(url: Optional[str]) -> Optional[str]:
+    if url:
+        for sec in proxy_secrets(url):
+            log.register_secret(sec)
+    return url
