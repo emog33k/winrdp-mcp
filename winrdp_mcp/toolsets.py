@@ -20,7 +20,7 @@ _log = log.get("toolsets")
 # Kept deliberately small (48 start tools including discovery + batch) so the start-up
 # tool list stays light; the heavier groups (files, admin, monitor, baseline, …) are
 # opt-in below.
-CORE = ["hosts", "provisioning", "system", "scripting", "ops", "waiters"]
+CORE = ["hosts", "provisioning", "system", "scripting", "ops", "waiters", "experiment"]
 
 # Optional groups the model can switch on by name. Values are tool-module short names.
 TOOLSETS: dict[str, list[str]] = {

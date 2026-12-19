@@ -20,6 +20,28 @@ def _clip(text: str, limit: int) -> tuple[str, bool]:
     return clipped, cut
 
 
+def _capture_png(ctx, host=None, session_id: Optional[int] = None) -> tuple[bytes, str]:
+    """Capture the interactive desktop as PNG bytes; returns (data, error)."""
+    cap = (
+        "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;"
+        "$b=[Windows.Forms.SystemInformation]::VirtualScreen;"
+        "$bmp=New-Object Drawing.Bitmap $b.Width,$b.Height;"
+        "$g=[Drawing.Graphics]::FromImage($bmp);"
+        "$g.CopyFromScreen($b.X,$b.Y,0,0,$bmp.Size);"
+        "$ms=New-Object IO.MemoryStream;"
+        "$bmp.Save($ms,[Drawing.Imaging.ImageFormat]::Png);"
+        "[Convert]::ToBase64String($ms.ToArray())"
+    )
+    r = ctx.exec_ps(cap, host=host, as_user=True, session_id=session_id, timeout=60)
+    b64 = "".join(ln.strip() for ln in r.stdout.splitlines() if ln.strip())
+    if not b64:
+        return b"", (r.stderr or "no image captured (is an RDP session connected?)")
+    try:
+        return base64.b64decode(b64), ""
+    except Exception as e:  # noqa: BLE001
+        return b"", f"invalid screenshot payload: {e}"
+
+
 def register(mcp, ctx) -> None:
     @mcp.tool
     def run_powershell(
@@ -141,24 +163,13 @@ def register(mcp, ctx) -> None:
     def screenshot(host: Optional[str] = None, monitor: int = 0,
                    session_id: Optional[int] = None):
         """Capture the interactive RDP desktop and return it as an image from the logged-on user's session. Requires a connected session; session_id picks one on a multi-session host."""
-        cap = (
-            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;"
-            "$b=[Windows.Forms.SystemInformation]::VirtualScreen;"
-            "$bmp=New-Object Drawing.Bitmap $b.Width,$b.Height;"
-            "$g=[Drawing.Graphics]::FromImage($bmp);"
-            "$g.CopyFromScreen($b.X,$b.Y,0,0,$bmp.Size);"
-            "$ms=New-Object IO.MemoryStream;"
-            "$bmp.Save($ms,[Drawing.Imaging.ImageFormat]::Png);"
-            "[Convert]::ToBase64String($ms.ToArray())"
-        )
-        r = ctx.exec_ps(cap, host=host, as_user=True, session_id=session_id, timeout=60)
-        b64 = "".join(ln.strip() for ln in r.stdout.splitlines() if ln.strip())
-        if not b64:
-            return {"error": "no image captured (is an RDP session connected?)", "stderr": r.stderr}
-        raw = base64.b64decode(b64)
+        raw, err = _capture_png(ctx, host=host, session_id=session_id)
+        if err:
+            return {"error": err}
         if Image is not None:
             return Image(data=raw, format="png")
-        return {"image_base64": b64, "format": "png", "bytes": len(raw)}
+        return {"image_base64": base64.b64encode(raw).decode("ascii"), "format": "png",
+                "bytes": len(raw)}
 
     @mcp.tool
     def reboot(host: Optional[str] = None, delay_seconds: int = 5, force: bool = True) -> dict:

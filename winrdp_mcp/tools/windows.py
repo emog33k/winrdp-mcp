@@ -8,6 +8,68 @@ from .. import ps
 from ..progress import Context, Progress
 from . import _validate as V
 
+DEFENDER_EVENT_IDS = [1116, 1117, 5007]
+
+
+def defender_events_query(ctx, host, *, count: int = 50, since_hours: int = 0,
+                          event_ids: Optional[list[int]] = None,
+                          include_raw: bool = False, oldest_first: bool = False,
+                          start_time: str = "", end_time: str = "") -> list:
+    """Shared Defender operational-event query (used by the tool and run_experiment).
+
+    ``start_time``/``end_time`` are optional ISO-8601 strings narrowing the event window
+    (takes precedence over ``since_hours``). Returns a compact list; validation failures
+    come back as ``[{"error": ...}]`` like the tool always did.
+    """
+    ids = list(event_ids) if event_ids is not None else list(DEFENDER_EVENT_IDS)
+    if not ids or any(not isinstance(i, int) or i <= 0 or i > 65535 for i in ids):
+        return [{"error": "event_ids must be a non-empty list of integers in 1..65535"}]
+    if not (1 <= int(count) <= 1000):
+        return [{"error": "count must be between 1 and 1000"}]
+    if not (0 <= int(since_hours) <= 24 * 365):
+        return [{"error": "since_hours must be between 0 and 8760"}]
+    id_ps = ",".join(str(int(i)) for i in ids)
+    filt = "@{LogName=$log;Id=@(" + id_ps + ")}"
+    time_filter = ""
+    if start_time:
+        time_filter += (
+            f"$flt['StartTime']=[DateTimeOffset]::Parse({ps.ps_string(start_time)}).LocalDateTime;"
+        )
+    elif int(since_hours) > 0:
+        time_filter += f"$flt['StartTime']=(Get-Date).AddHours(-{int(since_hours)});"
+    if end_time:
+        time_filter += (
+            f"$flt['EndTime']=[DateTimeOffset]::Parse({ps.ps_string(end_time)}).LocalDateTime;"
+        )
+    body = (
+        "$log='Microsoft-Windows-Windows Defender/Operational';"
+        f"$flt={filt};"
+        + time_filter
+        + f"$ev=@(Get-WinEvent -FilterHashtable $flt -MaxEvents {int(count)} "
+        "-ErrorAction SilentlyContinue);"
+        + ("$ev=@($ev|Sort-Object TimeCreated);" if oldest_first else "")
+        + "$out=@();"
+        "foreach($e in $ev){"
+        "$data=@{};"
+        "try{[xml]$x=$e.ToXml();"
+        "foreach($d in @($x.Event.EventData.Data)){"
+        "if($d.Name -and $null -ne $d.'#text'){$data[[string]$d.Name]=[string]$d.'#text'}"
+        "elseif($d.'#text'){if(-not $data.ContainsKey('Value')){$data['Value']=[string]$d.'#text'}}"
+        "}}catch{};"
+        "function __v($k){if($data.ContainsKey($k)){return $data[$k]}else{return $null}};"
+        "$out+=@{time=if($e.TimeCreated){$e.TimeCreated.ToString('o')}else{$null};"
+        "event_id=[int]$e.Id;name=(__v 'Threat Name');threat_id=(__v 'Threat ID');"
+        "path=(__v 'Path');process=(__v 'Process Name');action=(__v 'Action Name');"
+        "user=(__v 'Detection User');severity=(__v 'Severity Name');"
+        "old_value=(__v 'Old Value');new_value=(__v 'New Value');"
+        "error=(__v 'Error Description');"
+        + ("fields=$data" if include_raw else "fields=$null") +
+        "}"
+        "};"
+        "$result=@($out)"
+    )
+    return ps.as_list(ctx.exec_json(body, host=host, elevated=True, timeout=180))
+
 
 def register(mcp, ctx) -> None:
     # ------------------------------------------------------------------ CIM/WMI
@@ -149,43 +211,9 @@ def register(mcp, ctx) -> None:
                         host: Optional[str] = None, include_raw: bool = False,
                         oldest_first: bool = False) -> list:
         """Recent Defender operational events in compact form. Defaults to IDs 1116, 1117, 5007; each entry has time, event_id, name, threat_id, path, process, action, user, severity, old_value, new_value, error. include_raw adds EventData. Filter by since_hours, count (1..1000), event_ids."""
-        ids = list(event_ids) if event_ids is not None else [1116, 1117, 5007]
-        if not ids or any(not isinstance(i, int) or i <= 0 or i > 65535 for i in ids):
-            return [{"error": "event_ids must be a non-empty list of integers in 1..65535"}]
-        if not (1 <= int(count) <= 1000):
-            return [{"error": "count must be between 1 and 1000"}]
-        if not (0 <= int(since_hours) <= 24 * 365):
-            return [{"error": "since_hours must be between 0 and 8760"}]
-        id_ps = ",".join(str(int(i)) for i in ids)
-        filt = "@{LogName=$log;Id=@(" + id_ps + ")}"
-        body = (
-            "$log='Microsoft-Windows-Windows Defender/Operational';"
-            f"$flt={filt};"
-            f"if({int(since_hours)} -gt 0){{$flt['StartTime']=(Get-Date).AddHours(-{int(since_hours)})}};"
-            f"$ev=@(Get-WinEvent -FilterHashtable $flt -MaxEvents {int(count)} "
-            "-ErrorAction SilentlyContinue);"
-            + ("$ev=@($ev|Sort-Object TimeCreated);" if oldest_first else "")
-            + "$out=@();"
-            "foreach($e in $ev){"
-            "$data=@{};"
-            "try{[xml]$x=$e.ToXml();"
-            "foreach($d in @($x.Event.EventData.Data)){"
-            "if($d.Name -and $null -ne $d.'#text'){$data[[string]$d.Name]=[string]$d.'#text'}"
-            "elseif($d.'#text'){if(-not $data.ContainsKey('Value')){$data['Value']=[string]$d.'#text'}}"
-            "}}catch{};"
-            "function __v($k){if($data.ContainsKey($k)){return $data[$k]}else{return $null}};"
-            "$out+=@{time=if($e.TimeCreated){$e.TimeCreated.ToString('o')}else{$null};"
-            "event_id=[int]$e.Id;name=(__v 'Threat Name');threat_id=(__v 'Threat ID');"
-            "path=(__v 'Path');process=(__v 'Process Name');action=(__v 'Action Name');"
-            "user=(__v 'Detection User');severity=(__v 'Severity Name');"
-            "old_value=(__v 'Old Value');new_value=(__v 'New Value');"
-            "error=(__v 'Error Description');"
-            + ("fields=$data" if include_raw else "fields=$null") +
-            "}"
-            "};"
-            "$result=@($out)"
-        )
-        return ps.as_list(ctx.exec_json(body, host=host, elevated=True, timeout=180))
+        return defender_events_query(ctx, host, count=count, since_hours=since_hours,
+                                     event_ids=event_ids, include_raw=include_raw,
+                                     oldest_first=oldest_first)
     @mcp.tool
     def defender_exclusion_add(path: Optional[str] = None, host: Optional[str] = None,
                                extension: Optional[str] = None,

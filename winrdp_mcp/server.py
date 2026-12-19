@@ -64,7 +64,7 @@ READONLY = {
     "wait_for_window", "tail_file", "ocr_screen", "record_screen", "port_forward_list",
     "health_report", "whoami_priv", "failed_logons", "list_open_ports",
     "list_toolsets", "diagnose_host", "task_status", "defender_events",
-    "baseline_diff", "baseline_list",
+    "baseline_diff", "baseline_list", "cleanup_preview",
 }
 
 # Destructive tools: delete data, kill processes, cut access, or reboot. Clients should
@@ -77,7 +77,7 @@ DESTRUCTIVE = {
     "install_rdp_wrapper", "uac_set", "rdp_connect_to_console", "rdp_set_port",
     "unpersist_service", "task_stop", "defender_exclusion_remove",
     "defender_quarantine_restore", "defender_history_clear",
-    "baseline_restore", "defender_exclusions_set",
+    "baseline_restore", "defender_exclusions_set", "cleanup_apply",
 }
 
 # Idempotent writers: converge the box to a desired state, so re-running with the same
@@ -89,7 +89,7 @@ IDEMPOTENT = {
     "rdp_allow_multiple_sessions", "grant_acl", "take_own", "make_dir",
     "defender_exclusion_add", "defender_realtime", "file_delete", "remove_host",
     "enable_toolset", "disable_toolset", "defender_exclusion_remove",
-    "defender_exclusions_set", "baseline_restore", "transport_reset",
+    "defender_exclusions_set", "baseline_restore", "transport_reset", "cleanup_apply",
 }
 
 # Tools whose reach stays inside the target box (no internet/third-party endpoints) are a
@@ -108,7 +108,7 @@ CLOSED_WORLD = {
     "list_staged_tools", "list_windows", "task_status", "defender_events",
     "defender_exclusion_add", "defender_exclusions_set", "baseline_save",
     "baseline_diff", "baseline_list", "baseline_restore", "monitor_process",
-    "transport_reset",
+    "transport_reset", "cleanup_preview", "cleanup_apply",
 }
 
 # Acronyms that should stay upper-cased in the human-readable display title.
