@@ -19,7 +19,7 @@ startCommand:
         enum: [full, dynamic, admin, rdp, core]
         default: full
         description: >-
-          Which tool set to expose. 'full' = every tool (147); 'dynamic' = lean core
+          Which tool set to expose. 'full' = every tool (169); 'dynamic' = lean core
           with load-on-demand groups (enable_toolset); 'admin' = systems administration;
           'rdp' = RDP + desktop/GUI; 'core' = the essential subset.
       confirmDestructive:

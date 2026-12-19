@@ -3,6 +3,82 @@
 All notable changes to winrdp-mcp are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); this project uses semantic versioning.
 
+## [0.2.0] — 2026-12-20
+
+Large feature and hardening release after 0.1.11: fast/HTTP/safe file transfer, process and
+network behavior monitoring, snapshot/diff/restore baselines, token auditing, detached Python
+jobs, server-side output limits, and the AI security scan fixes. 169 tools (168 across 17
+modules + the `batch` meta-tool).
+
+### Added
+- **Transfer channels** (`file_upload`): `channel` = `auto` | `smb` | `sftp` | `local` | `http` |
+  `chunked`. `http` serves the file on a one-shot token-authenticated controller endpoint
+  (Range resume, optional gzip, SHA-256/size verification, optional temporary firewall rule;
+  binds the routed operator interface by default). Chunked WinRM uploads use gzip + resume and
+  WinRS env-var chunks (~7.5x fewer round-trips). `safe_transfer=True` and `write_encoded`
+  encode bytes (`xor`/`base64`/`gzip`/`gzip+xor`), upload an opaque blob, then atomically
+  decode + verify SHA-256 (+ optional execute/cleanup).
+- **Reliable downloads and folder sync**: `file_download` writes atomically and verifies
+  SHA-256/overwrite; `download_file`/`fetch_url_to_file` run server-side with redirects,
+  `.part` resume, custom headers, expected SHA-256/size; `sync_folder` adds archive
+  verification and safe encoded upload; `file_write(binary=True)`.
+- **Execution UX**: script runners accept `max_output`/`plain_text` and return
+  `truncated`/`stdout_bytes`/`stderr_bytes`; `run_python`/`run_python_file` `detach=True`
+  (Windows Scheduled Task or POSIX `nohup`) returns `job_id`; timeout errors explain detached
+  recovery; `enable_ssh` returns diagnostics and next steps on failure; `launch_as_user`
+  (process/shell/explorer) and `shell_execute`; `batch` meta-tool for sequential multi-call
+  requests.
+- **Behavior monitoring**: `run_and_monitor`/`monitor_process` poll CIM only
+  (`Win32_Process`, `Get-NetTCPConnection`/`Get-NetUDPEndpoint`), returning the process tree
+  with command lines/lifetimes, TCP/UDP endpoints, file changes, and optional kill tree.
+  Caps: `max_processes`/`max_connections` (default 500) with `processes_truncated` /
+  `connections_truncated`.
+- **Baselines**: `baseline_save`/`baseline_list`/`baseline_diff`/`baseline_restore` for
+  Defender exclusions, tasks, processes, files (with optional local backups), services,
+  users, firewall, startup; restore supports dry-run, exact exclusions, file restore, and
+  added-task cleanup.
+- **Defender triage**: `defender_events` compact event parser (1116/1117/5007 etc.),
+  `defender_exclusions_set` bulk set/replace, `defender_exclusion_add`
+  path/extension/process/ip.
+- **Token auditing**: `winrdp-mcp audit-tokens` measures definitions per tool/profile with
+  baseline compare; opt-in `WINRDP_TOOL_METRICS=1` + `winrdp-mcp token-report` aggregates
+  call counts, output token avg/p95/max, errors, duplicates (sizes/hashes only). Tool
+  descriptions trimmed and annotation titles opt-in (`WINRDP_TOOL_TITLES=1`); `dynamic`
+  profile starts at 48 tools (~8k schema tokens).
+
+### Changed
+- **Server-side output cap**: `WINRDP_DEFAULT_MAX_OUTPUT` defaults to 50,000 chars for
+  `run_powershell`, `run_python`, `run_python_file`, `run_script`, `run_cmd`, `run_sh`, and
+  waited file executions. `max_output=0` uses the server default, `-1` = unlimited, positive
+  = explicit cap (previously 0 meant unlimited). `truncated`/`stdout_bytes`/`stderr_bytes`
+  report clipping.
+- HTTP pull bind defaults to the operator interface IP routed to the target (loopback for
+  local targets) instead of `0.0.0.0`; explicit `http_bind`/`http_host` still override.
+- `task_status` includes `job_id`; `run_elevated` retries cleanup once on a dropped link;
+  `winrdp-mcp` now exposes 169 tools (56 read-only, 29 destructive, 84 mutating).
+- `dynamic` profile core is hosts/provisioning/system/scripting/ops/waiters (48 start tools
+  including discovery + batch); docs/catalog updated.
+
+### Fixed
+- **VDS smoke-test findings (Windows 10 / PowerShell 5.1)**: WinRS env-var chunked upload
+  now writes base64 text to `.gz.b64` instead of decoded gzip bytes (was producing 0-byte
+  remote files and elevated-wrapper timeouts); upload/decode snippets fail fast on errors via
+  `$ErrorActionPreference='Stop'`; XOR C# helper avoids an `i % n` loop that triggered
+  `BadImageFormatException` on some PS 5.1 hosts, fixing `xor`/`gzip+xor` decode and
+  `safe_transfer`.
+- Transfer/health/timeout diagnostics, `enable_ssh` failure guidance, and `launch_as_user`
+  session behavior hardened.
+
+### Security
+- AI security scan findings #1–#16: loopback/token-guarded HTTP transport mode, no TLS
+  downgrade or Basic-over-HTTP diagnostic fallback, Unicode smart-quote escaping, persisted
+  SSH host keys and policy propagation, Administrators-owned hardened staging dirs, per-run
+  user-session dir with env-passed auth key, fail-closed secret staging, WinRS env secret
+  upload, NSSM hash pin, owner-only sync zip, pip spec validation, updated read-only
+  annotations.
+- HTTP transfer endpoint defaults to a routed interface instead of wildcard; upload/decode
+  scripts fail loudly; output caps and monitor list limits prevent context flooding.
+
 ## [0.1.11] — 2026-11-07
 
 Health checks that tell the truth, safe timeouts, full Defender/quarantine
