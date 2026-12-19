@@ -111,7 +111,7 @@ CLOSED_WORLD = {
     "defender_exclusion_add", "defender_exclusions_set", "baseline_save",
     "baseline_diff", "baseline_list", "baseline_restore", "monitor_process",
     "transport_reset", "cleanup_preview", "cleanup_apply", "session_list",
-    "session_open", "session_close", "session_run", "audit_log_tail",
+    "session_close", "audit_log_tail",
 }
 
 # Acronyms that should stay upper-cased in the human-readable display title.

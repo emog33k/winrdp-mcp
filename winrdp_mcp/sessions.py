@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from . import config, elevation, log, ps
-from .config import REMOTE_SECURE, REMOTE_TMP
+from .config import REMOTE_SECURE
 from .transports import TransportError
 
 _log = log.get("sessions")
@@ -226,15 +226,34 @@ class RemoteWindowsBackend:
     def __init__(self, transport, session_id: str, idle_timeout: int,
                  start_dir: str = "") -> None:
         self.t = transport
-        self.base = f"{REMOTE_TMP}\\winrdp_sess_{session_id}"
         self.task = ""
         self.marker = ""
         self.initial_cwd = start_dir or ""
         self._closed = False
+        # Harden the shared staging roots BEFORE creating/uploading anything, then create a
+        # fresh per-session directory under the SYSTEM/Administrators-only secure root and
+        # lock its DACL itself. The worker runs as SYSTEM via a scheduled task, so an
+        # attacker-writable directory here would be a SYSTEM privilege-escalation vector.
+        self.base = f"{REMOTE_SECURE}\\winrdp_sess_{session_id}"
+        try:
+            self.t.run_ps(ps.ensure_remote_dirs(require_admin=True), timeout=60).raise_for_status(
+                "prepare secure remote dirs")
+            self.t.run_ps(
+                f"$d={ps.ps_string(self.base)};"
+                "if(Test-Path -LiteralPath $d){throw 'session directory already exists'};"
+                "New-Item -ItemType Directory -Path $d -Force|Out-Null;"
+                + ps._harden_dir_statement(),
+                timeout=60,
+            ).raise_for_status("create secure session dir")
+        except Exception as e:  # noqa: BLE001
+            self.close()
+            raise TransportError(
+                f"could not prepare secure session directory: {type(e).__name__}: {e}") from e
         worker_path = f"{self.base}\\worker.ps1"
         try:
             self.t.upload(_worker_source().encode("utf-8-sig"), worker_path, timeout=60)
         except Exception as e:  # noqa: BLE001
+            self.close()
             raise TransportError(f"session worker upload failed: {type(e).__name__}: {e}") from e
         argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                 "-File", worker_path, "-Dir", self.base, "-IdleTimeout", str(int(idle_timeout))]
@@ -369,6 +388,7 @@ class RemoteWindowsBackend:
             pass
 
 
+
 # ---------------------------------------------------------------------------
 # POSIX SSH interactive shell
 # ---------------------------------------------------------------------------
@@ -384,16 +404,22 @@ class PosixSSHBackend:
         client = getattr(transport, "_client", None)
         if client is None:
             raise TransportError("SSH transport does not expose a client for an interactive shell")
+        # Private per-session directory: atomic mkdir (fails if a symlink/dir already exists
+        # at the predictable path) with umask 077 and mode 700, so queued commands/outputs
+        # are readable only by the SSH account, not other local users on the host.
+        q = shlex.quote
         r = transport.run_sh(
-            f"mkdir -p {shlex.quote(self.base + '/cmd')} {shlex.quote(self.base + '/out')}",
+            f"umask 077; mkdir -m 700 {q(self.base)} && "
+            f"mkdir -m 700 {q(self.base + '/cmd')} {q(self.base + '/out')}",
             timeout=30)
         if not r.ok:
+            self.close()
             raise TransportError(f"could not create session dir: {r.stderr[:200]}")
         self.chan = client.invoke_shell(term="dumb", width=240, height=50)
         self.chan.settimeout(0.2)
         self._drain(0.2)
         marker = f"WINRDP_READY_{session_id}"
-        cmd = ""
+        cmd = "umask 077; "
         if start_dir:
             cmd += f"cd {shlex.quote(start_dir)} 2>/dev/null || true; "
         cmd += "printf 'WINRDP_READY_%s\\n' " + shlex.quote(session_id) + "\n"
@@ -445,8 +471,12 @@ class PosixSSHBackend:
         rc_path = f"{self.base}/out/{cid}.rc"
         cwd_path = f"{self.base}/out/{cid}.cwd"
         self.t.upload(script.encode("utf-8"), cmd_path, timeout=60)
-        marker = f"WINRDP_DONE_{cid}"
         q = shlex.quote
+        try:
+            self.t.run_sh(f"chmod 600 {q(cmd_path)}", timeout=30)
+        except Exception:  # noqa: BLE001
+            pass
+        marker = f"WINRDP_DONE_{cid}"
         line = (
             f"{{ . {q(cmd_path)} ; }} > {q(out_path)} 2> {q(err_path)}; "
             f"echo $? > {q(rc_path)}; pwd > {q(cwd_path)}; "

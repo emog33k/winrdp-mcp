@@ -36,7 +36,7 @@ if ($StartDir) {
   $setp = [powershell]::Create()
   $setp.Runspace = $rs
   try {
-    [void]$setp.AddScript("if(Test-Path -LiteralPath '$($StartDir.Replace("'", "''"))' -PathType Container){Set-Location -LiteralPath '$($StartDir.Replace("'", "''"))'}")
+    [void]$setp.AddScript('param($d) if(Test-Path -LiteralPath $d -PathType Container){Set-Location -LiteralPath $d}').AddArgument($StartDir)
     [void]$setp.Invoke()
   } catch {} finally { $setp.Dispose() }
 }
