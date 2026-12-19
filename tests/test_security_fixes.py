@@ -141,6 +141,9 @@ class _FakeTransport:
     def upload(self, data, remote_path, timeout=300):
         self.uploads.append((data, remote_path))
 
+    def upload_sensitive(self, data, remote_path, timeout=300):
+        self.uploads.append((data, remote_path))
+
 
 def test_stage_secrets_keeps_password_out_of_script():
     from winrdp_mcp.context import Context

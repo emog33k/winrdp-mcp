@@ -10,7 +10,9 @@
 
 from __future__ import annotations
 
+import hmac
 import json
+import os
 import sys
 
 import click
@@ -19,6 +21,60 @@ from . import __version__
 from .provision import ENABLE_WINRM_PS, bootstrap_oneliner
 from .server import build_server
 from .vault import Host, Vault
+
+_LOOPBACK_BINDS = {"127.0.0.1", "localhost", "::1"}
+
+
+class _BearerTokenMiddleware:
+    """Minimal ASGI bearer-token gate for HTTP MCP mode (when WINRDP_HTTP_TOKEN is set)."""
+
+    def __init__(self, app, token: str):
+        self.app = app
+        self._token = token
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        from starlette.responses import JSONResponse
+
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1")
+                   for k, v in scope.get("headers", [])}
+        got = headers.get("authorization", "")
+        want = f"Bearer {self._token}"
+        if not hmac.compare_digest(got.encode("utf-8"), want.encode("utf-8")):
+            resp = JSONResponse({"error": "unauthorized"}, status_code=401,
+                                headers={"WWW-Authenticate": "Bearer"})
+            await resp(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+def _http_auth_middleware(bind: str):
+    """Guard HTTP mode: loopback-only unless WINRDP_HTTP_TOKEN is configured.
+
+    A non-loopback bind without auth exposes shell/desktop control to anyone who can reach
+    the port. Requiring a bearer token (or refusing) closes that default-open exposure.
+    """
+    token = os.environ.get("WINRDP_HTTP_TOKEN", "").strip()
+    if bind not in _LOOPBACK_BINDS and not token:
+        raise click.ClickException(
+            f"refusing to bind the HTTP MCP server to non-loopback {bind!r} without "
+            "authentication. Set WINRDP_HTTP_TOKEN=<token> and send "
+            "`Authorization: Bearer <token>` from the client, or bind 127.0.0.1 and tunnel.")
+    if not token:
+        return None
+    from starlette.middleware import Middleware
+
+    return [Middleware(_BearerTokenMiddleware, token=token)]
+
+
+def _run_http(mcp, bind: str, port: int) -> None:
+    kwargs = {"transport": "http", "host": bind, "port": port}
+    mw = _http_auth_middleware(bind)
+    if mw:
+        kwargs["middleware"] = mw
+    mcp.run(**kwargs)
 
 
 @click.group(context_settings={"help_option_names": ["-h", "--help"]})
@@ -38,7 +94,7 @@ def serve(use_http: bool, bind: str, port: int, local: bool, debug: bool) -> Non
     mcp, ctx = build_server(local=local, debug=debug)
     try:
         if use_http:
-            mcp.run(transport="http", host=bind, port=port)
+            _run_http(mcp, bind, port)
         else:
             mcp.run()
     finally:
@@ -47,7 +103,7 @@ def serve(use_http: bool, bind: str, port: int, local: bool, debug: bool) -> Non
 
 @cli.command()
 @click.option("--http", "use_http", is_flag=True, help="Serve over HTTP (for remote Claude).")
-@click.option("--host", "bind", default="0.0.0.0", help="HTTP bind host.")
+@click.option("--host", "bind", default="127.0.0.1", help="HTTP bind host (default: loopback).")
 @click.option("--port", default=8765, type=int, help="HTTP port.")
 @click.option("--debug", is_flag=True, help="Verbose debug logging to stderr.")
 def agent(use_http: bool, bind: str, port: int, debug: bool) -> None:
@@ -56,7 +112,7 @@ def agent(use_http: bool, bind: str, port: int, debug: bool) -> None:
     mcp, ctx = build_server(local=True, seed_host=seed, debug=debug)
     try:
         if use_http:
-            mcp.run(transport="http", host=bind, port=port)
+            _run_http(mcp, bind, port)
         else:
             mcp.run()
     finally:

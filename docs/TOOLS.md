@@ -45,9 +45,9 @@ Tool visibility can be narrowed at startup: `WINRDP_ENABLED_TOOLS` (CSV allow-li
 | Provisioning / UAC / Tooling | `provisioning.py` | 11 | 2 | 2 | 7 |
 | System | `system.py` | 8 | 4 | 2 | 2 |
 | Scripting | `scripting.py` | 7 | 0 | 0 | 7 |
-| Files | `files.py` | 21 | 7 | 1 | 13 |
+| Files | `files.py` | 21 | 6 | 1 | 14 |
 | Admin | `admin.py` | 27 | 8 | 7 | 12 |
-| RDP | `rdp.py` | 12 | 3 | 5 | 4 |
+| RDP | `rdp.py` | 12 | 2 | 5 | 5 |
 | Software | `software.py` | 4 | 1 | 1 | 2 |
 | Network | `network.py` | 8 | 5 | 1 | 2 |
 | Windows | `windows.py` | 16 | 7 | 4 | 5 |
@@ -56,7 +56,7 @@ Tool visibility can be narrowed at startup: `WINRDP_ENABLED_TOOLS` (CSV allow-li
 | Scheduling | `scheduling.py` | 6 | 1 | 2 | 3 |
 | Tunnel | `tunnel.py` | 3 | 1 | 0 | 2 |
 | Ops | `ops.py` | 5 | 4 | 0 | 1 |
-| **Total** | | **156** | **55** | **27** | **74** |
+| **Total** | | **156** | **53** | **27** | **76** |
 
 ---
 
@@ -355,7 +355,7 @@ file_upload(local_path: str, remote_path: str, host: Optional[str] = None,
             max_mb: Optional[float] = None, force: bool = False)
 ```
 
-#### `file_download` — read-only
+#### `file_download` — mutating
 Download a file from a box to the operator machine.
 ```python
 file_download(remote_path: str, local_path: str, host: Optional[str] = None)
@@ -698,7 +698,7 @@ Redirect a session to the console with `tscon` (session steal/handoff). Requires
 rdp_connect_to_console(session_id: int, host: Optional[str] = None, target: str = "console")
 ```
 
-#### `rdp_connection_file` — read-only
+#### `rdp_connection_file` — mutating
 Generate a ready-to-use `.rdp` file on the operator machine for a registered box. If `store_credentials` and the operator is Windows, the password is stored via `cmdkey` (never returned to the model).
 ```python
 rdp_connection_file(host: Optional[str] = None, save_path: Optional[str] = None,

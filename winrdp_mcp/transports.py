@@ -29,7 +29,7 @@ import threading
 from dataclasses import dataclass
 from typing import Optional
 
-from . import log, ps
+from . import config, log, ps
 from .config import REMOTE_TMP
 
 _log = log.get("transport")
@@ -152,6 +152,15 @@ class Transport:
 
     def run_cmd(self, command: str, timeout: int = 120) -> ExecResult:  # pragma: no cover
         raise NotImplementedError
+
+    def upload_sensitive(self, data: bytes, remote_path: str, timeout: int = 300,
+                         progress=None) -> None:
+        """Upload secret material (e.g. an account password file).
+
+        Transports whose normal upload puts data on a remote command line (WinRM's chunked
+        fallback) override this to use a channel that doesn't. Everything else — SMB/SFTP,
+        local files, or an already-present fast channel — delegates to :meth:`upload`."""
+        self.upload(data, remote_path, timeout=timeout, progress=progress)
 
     def upload(self, data: bytes, remote_path: str, timeout: int = 300, progress=None) -> None:
         """Default upload: stream base64 chunks through PowerShell (works everywhere).
@@ -285,6 +294,7 @@ class WinRMTransport(Transport):
         auth: str = "ntlm",
         domain: str = "",
         cert_validation: str = "ignore",
+        ssh_host_key_policy: str = "auto",
     ) -> None:
         self.host = host
         self._use_ssl = use_ssl
@@ -295,6 +305,7 @@ class WinRMTransport(Transport):
         self._password = password
         self._auth = auth
         self._cert_validation = cert_validation
+        self._ssh_host_key_policy = ssh_host_key_policy
         self._fchan = None  # lazy fast file channel: None=untried, False=none, else (kind,obj)
         # pywinrm's Session (requests.Session + the open WSMan shell) is NOT thread-safe:
         # two concurrent calls on one host would interleave and wedge the shell (HTTP 400
@@ -481,7 +492,8 @@ class WinRMTransport(Transport):
         # is chrooted without one); claiming "sftp (verified)" then would be a false positive.
         try:
             if port_open(self.host, SSH_PORT, timeout=2):
-                ssh = SSHTransport(self.host, usr, self._password, port=SSH_PORT)
+                ssh = SSHTransport(self.host, usr, self._password, port=SSH_PORT,
+                                   host_key_policy=getattr(self, "_ssh_host_key_policy", "auto"))
                 try:
                     if ssh.verify_sftp():
                         self._fchan = ("sftp", ssh)
@@ -532,6 +544,92 @@ class WinRMTransport(Transport):
                     self._drop_fast_channel()
             super().upload(data, remote_path, timeout=timeout, progress=progress)
 
+    def upload_sensitive(self, data: bytes, remote_path: str, timeout: int = 300,
+                         progress=None) -> None:
+        """Upload a secret without putting it on the remote command line.
+
+        Fast channels (SMB/SFTP) are already safe. Without one, the normal base chunk loop
+        would embed base64 pieces of the secret in ``powershell -EncodedCommand`` — visible
+        in process command lines / Event 4688. Instead pass each chunk as a WinRS shell
+        environment variable in the SOAP Create request and have a static script write it;
+        only ``$env:WINRDP_UPLOAD_*`` carries the data, never ``powershell.exe -EncodedCommand``.
+        """
+        with self._oplock:
+            ch = self._fast_channel()
+            if ch:
+                kind, obj = ch
+                try:
+                    obj.write(data, remote_path) if kind == "smb" else obj.upload(data, remote_path, timeout)
+                    if progress is not None:
+                        try:
+                            progress(len(data), len(data))
+                        except Exception:  # noqa: BLE001
+                            pass
+                    return
+                except Exception as e:  # noqa: BLE001
+                    _log.debug("winrm %s: fast sensitive upload failed (%s); env fallback", self.host, e)
+                    self._drop_fast_channel()
+            self._upload_via_env(data, remote_path, timeout)
+            if progress is not None:
+                try:
+                    progress(len(data), len(data))
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _run_ps_with_env(self, script: str, env: dict, timeout: int = 120) -> ExecResult:
+        """Run a short PowerShell script with ``env`` set on the WinRS shell (not its argv)."""
+        enc = ps.encode_command(script)
+        cmd = f"powershell -NoProfile -NonInteractive -EncodedCommand {enc}"
+
+        def go():
+            protocol = self._session.protocol
+            shell_id = protocol.open_shell(env_vars=dict(env))
+            cmd_id = None
+            try:
+                cmd_id = protocol.run_command(shell_id, cmd)
+                return protocol.get_command_output(shell_id, cmd_id)
+            finally:
+                if cmd_id is not None:
+                    try:
+                        protocol.cleanup_command(shell_id, cmd_id)
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    protocol.close_shell(shell_id)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        with self._oplock:
+            self._apply_timeout(timeout)
+            out, err, rc = self._run(go, idempotent=False)
+        return ExecResult(out.decode("utf-8", "replace"), err.decode("utf-8", "replace"), rc)
+
+    def _upload_via_env(self, data: bytes, remote_path: str, timeout: int = 300) -> None:
+        # WinRS/WinRM env blocks are comfortably under the 32 KiB Windows limit at 12k chars.
+        _ENV_CHUNK = 12000
+        b64 = base64.b64encode(data).decode("ascii")
+        chunks = [b64[i:i + _ENV_CHUNK] for i in range(0, len(b64), _ENV_CHUNK)] or [""]
+        for i, chunk in enumerate(chunks):
+            if i == 0:
+                script = (
+                    "$b=[Convert]::FromBase64String($env:WINRDP_UPLOAD_B64);"
+                    "[IO.File]::WriteAllBytes($env:WINRDP_UPLOAD_PATH,$b)"
+                )
+            else:
+                script = (
+                    "$b=[Convert]::FromBase64String($env:WINRDP_UPLOAD_B64);"
+                    "$f=[IO.File]::Open($env:WINRDP_UPLOAD_PATH,'Append','Write');"
+                    "try{$f.Write($b,0,$b.Length)}finally{$f.Close()}"
+                )
+            if not b64:
+                script = "[IO.File]::WriteAllBytes($env:WINRDP_UPLOAD_PATH,[byte[]]@())"
+            r = self._run_ps_with_env(
+                script,
+                {"WINRDP_UPLOAD_PATH": remote_path, "WINRDP_UPLOAD_B64": chunk},
+                timeout=timeout,
+            )
+            r.raise_for_status("write sensitive file")
+
     def download(self, remote_path: str, timeout: int = 300) -> bytes:
         with self._oplock:
             ch = self._fast_channel()
@@ -565,6 +663,85 @@ class WinRMTransport(Transport):
 # ---------------------------------------------------------------------------
 # SSH (Windows OpenSSH)
 # ---------------------------------------------------------------------------
+def _known_hosts_path() -> str:
+    """Per-user writable known_hosts for winrdp-mcp (persists TOFU keys across runs)."""
+    return str(config.data_dir() / "known_hosts")
+
+
+def _load_known_hosts(client) -> None:
+    """Load system/user known_hosts AND winrdp's persisted known_hosts into ``client``."""
+    try:
+        client.load_system_host_keys()
+    except Exception as e:  # noqa: BLE001 — an unreadable system file must not block connect
+        _log.debug("ssh: could not load system host keys: %s", e)
+    kh = _known_hosts_path()
+    try:
+        if os.path.exists(kh):
+            client.load_host_keys(kh)
+    except Exception as e:  # noqa: BLE001
+        _log.warning("ssh: could not load known_hosts %s: %s", kh, e)
+
+
+def _persist_known_hosts(client) -> None:
+    """Save keys accepted by AutoAddPolicy so the next connection verifies them."""
+    kh = _known_hosts_path()
+    try:
+        os.makedirs(os.path.dirname(kh), exist_ok=True)
+        client.get_host_keys().save(kh)
+    except Exception as e:  # noqa: BLE001
+        _log.warning("ssh: could not persist host key to %s: %s", kh, e)
+
+
+def open_ssh_client(
+    host: str,
+    username: str,
+    password: str = "",
+    *,
+    port: int = 22,
+    key_filename: Optional[str] = None,
+    host_key_policy: str = "auto",
+    timeout: int = 15,
+    look_for_keys: Optional[bool] = None,
+    allow_agent: Optional[bool] = None,
+):
+    """Connect a paramiko SSHClient with persistent trust-on-first-use / strict policies.
+
+    host_key_policy: "auto" = trust-on-first-use, persisted to winrdp's known_hosts after a
+    successful connect; "reject" = only accept keys already present in known_hosts (system,
+    user, or winrdp's file). New keys are NOT saved if authentication fails.
+    """
+    import paramiko
+
+    client = paramiko.SSHClient()
+    _load_known_hosts(client)
+    policy = paramiko.RejectPolicy() if host_key_policy == "reject" else paramiko.AutoAddPolicy()
+    client.set_missing_host_key_policy(policy)
+    if look_for_keys is None:
+        look_for_keys = bool(key_filename)
+    if allow_agent is None:
+        allow_agent = bool(key_filename)
+    try:
+        client.connect(
+            hostname=host,
+            port=port,
+            username=username,
+            password=password or None,
+            key_filename=key_filename,
+            look_for_keys=look_for_keys,
+            allow_agent=allow_agent,
+            timeout=timeout,
+        )
+    except Exception:
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+    if host_key_policy != "reject":
+        _persist_known_hosts(client)
+    return client
+
+
 class SSHTransport(Transport):
     name = "ssh"
 
@@ -578,27 +755,13 @@ class SSHTransport(Transport):
         key_filename: Optional[str] = None,
         host_key_policy: str = "auto",
     ) -> None:
-        import paramiko
-
         self.host = host
         self.port = port
         self._oplock = threading.RLock()  # serialize channel/SFTP use (paramiko isn't safe under races)
         self._posix: Optional[bool] = None  # cached: does this host have a POSIX shell?
-        self._client = paramiko.SSHClient()
-        self._client.load_system_host_keys()
-        # host_key_policy: "auto" = trust-on-first-use (pragmatic for fresh boxes),
-        # "reject" = only accept keys already in known_hosts (production).
-        policy = paramiko.RejectPolicy() if host_key_policy == "reject" else paramiko.AutoAddPolicy()
-        self._client.set_missing_host_key_policy(policy)
-        self._client.connect(
-            hostname=host,
-            port=port,
-            username=username,
-            password=password or None,
-            key_filename=key_filename,
-            look_for_keys=bool(key_filename),
-            allow_agent=bool(key_filename),
-            timeout=15,
+        self._client = open_ssh_client(
+            host, username, password, port=port, key_filename=key_filename,
+            host_key_policy=host_key_policy,
         )
 
     def is_posix(self) -> bool:

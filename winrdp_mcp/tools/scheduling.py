@@ -7,12 +7,15 @@ from __future__ import annotations
 from typing import Optional
 
 from .. import ps
-from ..config import REMOTE_TMP, REMOTE_TOOLS
+from ..config import REMOTE_SECURE, REMOTE_TMP, REMOTE_TOOLS
 from ..progress import Context, Progress
 from . import _validate as V
 
 _NSSM_URL = "https://nssm.cc/release/nssm-2.24.zip"
 _NSSM_EXE = REMOTE_TOOLS + r"\nssm.exe"
+# SHA-256 of nssm-2.24/win64/nssm.exe shipped in the official nssm-2.24.zip. Never execute a
+# cached/downloaded nssm.exe whose hash doesn't match this pin.
+_NSSM_SHA256 = "f689ee9af94b00e9e3f0bb072b34caaf207f32dcb4f5782fc9ca351df9a06c97"
 
 # Task Scheduler HRESULTs that are status, not an exit code (0x41300-0x41303).
 _TASK_PSEUDO_RC = {267008: "ready", 267009: "running", 267010: "not_scheduled",
@@ -81,14 +84,17 @@ def register(mcp, ctx) -> None:
         Stop it with task_stop(name); read more of a log with tail_file(stdout_log).
         """
         V.obj_name(name, "name")
-        marker = f"{REMOTE_TMP}\\{name}"
+        secure_marker = f"{REMOTE_SECURE}\\{name}"
+        tmp_marker = f"{REMOTE_TMP}\\{name}"
         body = (
-            f"$n={ps.ps_string(name)};$marker={ps.ps_string(marker)};"
+            f"$n={ps.ps_string(name)};$ms={ps.ps_string(secure_marker)};$mt={ps.ps_string(tmp_marker)};"
             "$t=Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue;"
             "$i=if($t){Get-ScheduledTaskInfo -TaskName $n -ErrorAction SilentlyContinue}else{$null};"
-            "$pids=@();try{$pids=@(Get-CimInstance Win32_Process "
-            "-Filter \"CommandLine LIKE '%$marker%'\" -ErrorAction SilentlyContinue|"
-            "ForEach-Object{$_.ProcessId})}catch{};"
+            # New tasks stage scripts/logs in REMOTE_SECURE; detect legacy tasks still in REMOTE_TMP.
+            "$marker=$ms;if(-not(@('.ps1','.out','.err','.done')|Where-Object{Test-Path -LiteralPath ($ms+$_) })){$marker=$mt};"
+            "$pids=@();foreach($mk in @($ms,$mt)){try{$pids+=@(Get-CimInstance Win32_Process "
+            "-Filter \"CommandLine LIKE '%$mk%'\" -ErrorAction SilentlyContinue|"
+            "ForEach-Object{$_.ProcessId})}catch{}};$pids=@($pids|Sort-Object -Unique);"
             + _tail_ps("o", "$marker+'.out'", lines, max_bytes)
             + _tail_ps("e", "$marker+'.err'", lines, max_bytes) +
             "$result=@{task=$n;exists=($t -ne $null);"
@@ -128,7 +134,7 @@ def register(mcp, ctx) -> None:
             r["status"] = "not_found"
         r["hint"] = ("still running — poll task_status again, or task_stop to cancel"
                      if running else
-                     f"not found: no task '{name}' and no logs under {REMOTE_TMP}"
+                     f"not found: no task '{name}' and no logs in the staging dirs"
                      if r["status"] == "not_found" else
                      "finished — exit_code 0 means success; read more with tail_file(stdout_log)")
         return r
@@ -140,17 +146,18 @@ def register(mcp, ctx) -> None:
         start_process). Also kills any powershell/child processes the task spawned from its
         staged script, then (by default) unregisters the task. Returns what it stopped."""
         V.obj_name(name, "name")
-        # The detached wrapper runs `powershell -File <REMOTE_TMP>\<task>.ps1`; find any live
-        # process whose command line references that script (the task's own tree) and kill it.
-        from ..config import REMOTE_TMP
-        script_marker = f"{REMOTE_TMP}\\{name}"
+        # Detached/UI wrappers are staged in REMOTE_SECURE (new) or REMOTE_TMP (legacy); find
+        # any live process whose command line references that script (the task's tree) and kill it.
+        marker_secure = f"{REMOTE_SECURE}\\{name}"
+        marker_tmp = f"{REMOTE_TMP}\\{name}"
         body = (
-            f"$n={ps.ps_string(name)};$marker={ps.ps_string(script_marker)};"
+            f"$n={ps.ps_string(name)};$markers=@({ps.ps_string(marker_secure)},{ps.ps_string(marker_tmp)});"
             "$killed=@();"
             "try{Stop-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue}catch{};"
             # kill processes spawned from the task's staged script (and their children, /T)
-            "try{$procs=@(Get-CimInstance Win32_Process -Filter \"CommandLine LIKE '%$marker%'\" "
-            "-ErrorAction SilentlyContinue);foreach($p in $procs){"
+            "try{$procs=@();foreach($mk in $markers){$procs+=@(Get-CimInstance Win32_Process "
+            "-Filter \"CommandLine LIKE '%$mk%'\" -ErrorAction SilentlyContinue)};"
+            "foreach($p in @($procs|Sort-Object ProcessId -Unique)){"
             "try{& taskkill /PID $($p.ProcessId) /T /F 2>$null|Out-Null;$killed+=$p.ProcessId}catch{}}}catch{};"
             + ("try{Unregister-ScheduledTask -TaskName $n -Confirm:$false -ErrorAction SilentlyContinue}catch{};"
                if unregister else "")
@@ -189,17 +196,32 @@ def register(mcp, ctx) -> None:
         start_type = "SERVICE_AUTO_START" if autostart else "SERVICE_DEMAND_START"
         body = (
             ps.ensure_remote_dirs() + ";"
-            # ensure nssm.exe present
-            f"if(-not(Test-Path {ps.ps_string(_NSSM_EXE)})){{"
+            # Ensure a verified nssm.exe: reuse only if its SHA-256 matches the pin, else
+            # delete and re-download from the official zip inside the locked secure dir
+            # (never execute an attacker-planted cached nssm.exe as SYSTEM).
+            f"$n={ps.ps_string(_NSSM_EXE)};$sec={ps.ps_string(REMOTE_SECURE)};"
+            f"$want='{_NSSM_SHA256}';$ok=$false;"
+            "if(Test-Path -LiteralPath $n){"
+            "$h=(Get-FileHash -LiteralPath $n -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash;"
+            "if($h -eq $want){$ok=$true}else{Remove-Item -LiteralPath $n -Force -ErrorAction SilentlyContinue}};"
+            "if(-not $ok){"
             "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;"
-            "$z=Join-Path $env:TEMP 'nssm.zip';$d=Join-Path $env:TEMP 'nssm_x';"
+            "$z=Join-Path $sec 'nssm.zip';$d=Join-Path $sec 'nssm_x';"
+            "Remove-Item -LiteralPath $z,$d -Recurse -Force -ErrorAction SilentlyContinue;"
             f"(New-Object Net.WebClient).DownloadFile({ps.ps_string(_NSSM_URL)},$z);"
-            "if(Test-Path $d){Remove-Item $d -Recurse -Force};Expand-Archive $z -DestinationPath $d -Force;"
-            "$src=Get-ChildItem $d -Recurse -Filter nssm.exe|Where-Object{$_.FullName -match 'win64'}|Select-Object -First 1;"
-            "if(-not $src){$src=Get-ChildItem $d -Recurse -Filter nssm.exe|Select-Object -First 1};"
-            f"Copy-Item $src.FullName {ps.ps_string(_NSSM_EXE)} -Force;Remove-Item $z,$d -Recurse -Force -EA SilentlyContinue}};"
+            "Expand-Archive -Path $z -DestinationPath $d -Force;"
+            "$src=Get-ChildItem -LiteralPath $d -Recurse -Filter nssm.exe|Where-Object{$_.FullName -match 'win64'}|Select-Object -First 1;"
+            "if(-not $src){$src=Get-ChildItem -LiteralPath $d -Recurse -Filter nssm.exe|Select-Object -First 1};"
+            "if(-not $src){throw 'nssm.exe not found in archive'};"
+            "$h=(Get-FileHash -LiteralPath $src.FullName -Algorithm SHA256).Hash;"
+            "if($h -ne $want){Remove-Item -LiteralPath $z,$d -Recurse -Force -ErrorAction SilentlyContinue;throw \"nssm.exe hash mismatch: $h\"};"
+            "Copy-Item -LiteralPath $src.FullName -Destination $n -Force;"
+            "Remove-Item -LiteralPath $z,$d -Recurse -Force -ErrorAction SilentlyContinue;"
+            "$h=(Get-FileHash -LiteralPath $n -Algorithm SHA256).Hash;"
+            "if($h -ne $want){throw \"nssm.exe verification failed after copy: $h\"}"
+            "};"
             # (re)install the service
-            f"$n={ps.ps_string(_NSSM_EXE)};$svc={ps.ps_string(name)};"
+            f"$svc={ps.ps_string(name)};"
             "& $n stop $svc 2>$null|Out-Null;& $n remove $svc confirm 2>$null|Out-Null;"
             "& $n install $svc $env:ComSpec 2>$null|Out-Null;"
             f"& $n set $svc AppParameters {ps.ps_string('/c ' + command)}|Out-Null;"
@@ -220,8 +242,11 @@ def register(mcp, ctx) -> None:
         """Stop and remove a service previously created with persist_as_service (NSSM)."""
         V.obj_name(name, "name")
         body = (
-            f"$n={ps.ps_string(_NSSM_EXE)};$svc={ps.ps_string(name)};"
-            "if(Test-Path $n){& $n stop $svc 2>$null|Out-Null;& $n remove $svc confirm 2>$null|Out-Null}"
+            f"$n={ps.ps_string(_NSSM_EXE)};$svc={ps.ps_string(name)};$want='{_NSSM_SHA256}';$ok=$false;"
+            "if(Test-Path -LiteralPath $n){"
+            "$h=(Get-FileHash -LiteralPath $n -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash;"
+            "if($h -eq $want){$ok=$true}};"
+            "if($ok){& $n stop $svc 2>$null|Out-Null;& $n remove $svc confirm 2>$null|Out-Null}"
             "else{& sc.exe stop $svc 2>$null|Out-Null;& sc.exe delete $svc 2>$null|Out-Null};"
             "$result=@{removed=$true;service=$svc}"
         )

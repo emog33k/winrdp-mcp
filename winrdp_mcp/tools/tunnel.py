@@ -68,16 +68,17 @@ class _Handler(socketserver.BaseRequestHandler):
 
 class _Tunnel:
     def __init__(self, alias, host, username, password, remote_host, remote_port, local_port,
-                 ssh_port=22):
-        import paramiko
+                 ssh_port=22, host_key_policy="auto"):
+        from ..transports import open_ssh_client
 
         self.alias = alias
         self.remote = f"{remote_host}:{remote_port}"
-        self._client = paramiko.SSHClient()
-        self._client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        self._client.connect(hostname=host, port=ssh_port, username=username,
-                             password=password or None, look_for_keys=False,
-                             allow_agent=False, timeout=15)
+        # Honor the host's SSH host-key policy (reject/TOFU) and share winrdp's known_hosts
+        # instead of blindly trusting whatever answers on port 22.
+        self._client = open_ssh_client(
+            host, username, password, port=ssh_port, host_key_policy=host_key_policy,
+            look_for_keys=False, allow_agent=False,
+        )
         try:
             transport = self._client.get_transport()
 
@@ -123,7 +124,8 @@ def register(mcp, ctx) -> None:
         h = ctx.resolve(host)
         try:
             t = _Tunnel(h.alias, h.host, h.username, h.password, remote_host, int(remote_port),
-                        int(local_port), ssh_port=getattr(h, "ssh_port", 22))
+                        int(local_port), ssh_port=getattr(h, "ssh_port", 22),
+                        host_key_policy=getattr(h, "ssh_host_key_policy", "auto"))
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": f"tunnel failed: {e} — is OpenSSH running on the box? "
                                           "run enable_ssh or provision_host."}

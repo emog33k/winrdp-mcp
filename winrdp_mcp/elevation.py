@@ -16,13 +16,15 @@ Also exposes helpers to read and change the machine's UAC policy.
 from __future__ import annotations
 
 import binascii
+import json
 import os
+import re
 import time
 from dataclasses import dataclass
 from typing import Optional
 
 from . import ps
-from .config import REMOTE_TMP
+from .config import REMOTE_SECURE, REMOTE_TMP
 from .transports import ExecResult, Transport, TransportError
 
 # Parse qwinsta's fixed-width columns into the active (or disconnected) interactive user.
@@ -176,7 +178,8 @@ def run_elevated(
     """
     rid = _rid()
     task = f"winrdp_elev_{rid}"
-    base = f"{REMOTE_TMP}\\{task}"
+    # SYSTEM-run scripts belong in the admin-only secure dir, never in user-writable temp.
+    base = f"{REMOTE_SECURE}\\{task}"
     remote_ps = base + ".ps1"
     out_f = base + ".out"
     err_f = base + ".err"
@@ -194,6 +197,8 @@ def run_elevated(
         f"Set-Content -LiteralPath {ps.ps_string(done_f)} -Value \"rc=$rc\" -Encoding ascii"
         "}"
     )
+    transport.run_ps(ps.ensure_remote_dirs(require_admin=True), timeout=60).raise_for_status(
+        "prepare secure dir")
     # UTF-8 BOM so both Windows PowerShell 5.1 and PowerShell 7 read `-File` correctly.
     transport.upload(wrapper.encode("utf-8-sig"), remote_ps)
 
@@ -281,12 +286,14 @@ def run_detached(transport: Transport, script: str, *, run_as: str = "SYSTEM") -
     """
     rid = _rid()
     task = f"winrdp_bg_{rid}"
-    base = f"{REMOTE_TMP}\\{task}"
+    base = f"{REMOTE_SECURE}\\{task}"
     remote_ps, out_f, err_f = base + ".ps1", base + ".out", base + ".err"
     wrapper = (
         "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
         f"& {{{script}}} 1> {ps.ps_string(out_f)} 2> {ps.ps_string(err_f)}"
     )
+    transport.run_ps(ps.ensure_remote_dirs(require_admin=True), timeout=60).raise_for_status(
+        "prepare secure dir")
     transport.upload(wrapper.encode("utf-8-sig"), remote_ps)
     arg = f'-NoProfile -ExecutionPolicy Bypass -File "{remote_ps}"'
     reg = (
@@ -317,8 +324,33 @@ def _safe_read(transport: Transport, path: str) -> str:
     return r.stdout
 
 
+def _user_session_dir_ps(run_dir: str, user: str) -> str:
+    """PowerShell snippet creating ``run_dir`` with a DACL that only the interactive user
+    (Modify), SYSTEM and Administrators (FullControl) can access."""
+    return (
+        "$ErrorActionPreference='Stop';"
+        f"$d={ps.ps_string(run_dir)};"
+        "if(-not(Test-Path -LiteralPath $d)){New-Item -ItemType Directory -Path $d -Force|Out-Null};"
+        f"$__sid=(New-Object System.Security.Principal.NTAccount({ps.ps_string(user)})).Translate("
+        "[System.Security.Principal.SecurityIdentifier]).Value;"
+        "$__f=[System.Security.AccessControl.FileSystemRights]::FullControl;"
+        "$__m=[System.Security.AccessControl.FileSystemRights]::Modify;"
+        "$__i=[System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit';"
+        "$__t=[System.Security.AccessControl.AccessControlType]::Allow;"
+        "$__a=New-Object System.Security.AccessControl.DirectorySecurity;"
+        "$__a.SetAccessRuleProtection($true,$false);"
+        "foreach($__s in @('S-1-5-18','S-1-5-32-544')){"
+        "$__a.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule("
+        "(New-Object System.Security.Principal.SecurityIdentifier($__s)),$__f,$__i,'None',$__t)))};"
+        "$__a.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule("
+        "(New-Object System.Security.Principal.SecurityIdentifier($__sid)),$__m,$__i,'None',$__t)));"
+        "Set-Acl -LiteralPath $d -AclObject $__a"
+    )
+
+
 def run_in_user_session(transport: Transport, script: str, *, timeout: int = 120,
-                        session_id: Optional[int] = None) -> ExecResult:
+                        session_id: Optional[int] = None,
+                        env: Optional[dict] = None) -> ExecResult:
     """Run ``script`` inside an interactive user's session (for GUI work).
 
     Uses a Scheduled Task bound to that user with an interactive logon so the process
@@ -326,15 +358,27 @@ def run_in_user_session(transport: Transport, script: str, *, timeout: int = 120
     :func:`list_sessions`; without it the first Active session is used. A disconnected
     session has no composed desktop and fails with an actionable message.
 
+    Scripts and outputs live in a per-run directory locked to that interactive user +
+    SYSTEM/Administrators (not the shared temp dir), so other local users can't read or
+    swap them. ``env`` values (e.g. an agent auth key) are passed through a short-lived
+    JSON file in that directory and loaded into the child process environment by the
+    wrapper — never into a command line or the wrapper script itself.
+
     Limitation: Task Scheduler binds to the USER, not to a session id — if the same user
     has several interactive sessions the OS picks one. True per-session pinning needs
     CreateProcessAsUser.
     """
     rid = _rid()
     task = f"winrdp_ui_{rid}"
-    remote_ps = f"{REMOTE_TMP}\\{task}.ps1"
-    out_f = f"{REMOTE_TMP}\\{task}.out"
-    done_f = f"{REMOTE_TMP}\\{task}.done"
+    run_dir = f"{REMOTE_TMP}\\{task}"
+    remote_ps = f"{run_dir}\\run.ps1"
+    out_f = f"{run_dir}\\run.out"
+    done_f = f"{run_dir}\\run.done"
+    env_f = f"{run_dir}\\env.json"
+    if env:
+        for k in env:
+            if not isinstance(k, str) or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+                raise ValueError(f"invalid environment variable name: {k!r}")
 
     rows = [r for r in (list_sessions(transport).get("rows") or []) if r.get("user")]
     if session_id is not None:
@@ -366,8 +410,24 @@ def run_in_user_session(transport: Transport, script: str, *, timeout: int = 120
             raise TransportError("no interactive user session on the box for GUI / as_user ops")
     user = chosen["user"]
 
+    transport.run_ps(ps.ensure_remote_dirs(require_admin=True), timeout=60).raise_for_status(
+        "prepare remote dirs")
+    transport.run_ps(_user_session_dir_ps(run_dir, user), timeout=60).raise_for_status(
+        "prepare user session dir")
+    env_prelude = ""
+    if env:
+        payload = json.dumps({str(k): str(v) for k, v in env.items()}).encode("utf-8")
+        transport.upload_sensitive(payload, env_f)
+        env_prelude = (
+            f"$__e=Get-Content -LiteralPath {ps.ps_string(env_f)} -Raw|ConvertFrom-Json;"
+            "foreach($__p in $__e.PSObject.Properties){"
+            "[Environment]::SetEnvironmentVariable($__p.Name,[string]$__p.Value,'Process')};"
+            f"Remove-Item -LiteralPath {ps.ps_string(env_f)} -Force -ErrorAction SilentlyContinue;"
+        )
+
     wrapper = (
         "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+        + env_prelude +
         "try{"
         f"& {{{script}}} *> {ps.ps_string(out_f)};$rc=$LASTEXITCODE;if($null -eq $rc){{$rc=0}}"
         f"}}catch{{$_|Out-File -FilePath {ps.ps_string(out_f)} -Append -Encoding utf8;$rc=1"
@@ -382,8 +442,8 @@ def run_in_user_session(transport: Transport, script: str, *, timeout: int = 120
         f"Register-ScheduledTask -TaskName {ps.ps_string(task)} -Action $a -Principal $p -Force|Out-Null;"
         f"Start-ScheduledTask -TaskName {ps.ps_string(task)}"
     )
-    transport.run_ps(register, timeout=60).raise_for_status("register UI task")
     try:
+        transport.run_ps(register, timeout=60).raise_for_status("register UI task")
         # Poll for completion (fast for screenshot/clipboard; a persistent GUI launcher
         # returns rc unknown once we stop waiting — reported as still_running).
         deadline = time.time() + timeout
@@ -406,7 +466,7 @@ def run_in_user_session(transport: Transport, script: str, *, timeout: int = 120
         try:
             transport.run_ps(
                 f"Unregister-ScheduledTask -TaskName {ps.ps_string(task)} -Confirm:$false -ErrorAction SilentlyContinue;"
-                f"Remove-Item -LiteralPath {ps.ps_string(remote_ps)},{ps.ps_string(out_f)},{ps.ps_string(done_f)} -Force -ErrorAction SilentlyContinue",
+                f"Remove-Item -LiteralPath {ps.ps_string(run_dir)} -Recurse -Force -ErrorAction SilentlyContinue",
                 timeout=30,
             )
         except Exception:  # noqa: BLE001

@@ -166,7 +166,6 @@ def register(mcp, ctx) -> None:
         MUST pass an auth_key, otherwise it would be an unauthenticated remote desktop-control
         endpoint. Requires Python + pip on the box.
         """
-        # auth_key is spliced into the launch command; a token has no quotes/shell meta.
         if auth_key:
             V.token(auth_key, "auth_key")
         loopback = bind in ("127.0.0.1", "localhost", "::1")
@@ -192,13 +191,16 @@ def register(mcp, ctx) -> None:
         prog.report(15, "installing the UI agent (pip install winremote-mcp)")
         install = t.run_ps("python -m pip install --upgrade winremote-mcp", timeout=600)
         prog.report(80, "starting the UI agent in the desktop session")
-        keyarg = f" --auth-key {auth_key}" if auth_key else ""
-        # launch in the interactive session so it can see the desktop
+        # launch in the interactive session so it can see the desktop.
+        # The auth key is NOT put on the process command line: winremote-mcp reads
+        # WINREMOTE_AUTH_KEY from the environment, and run_in_user_session passes it through
+        # a short-lived user-private env file loaded by the wrapper (never argv/script body).
         launch = (
             f"Start-Process -WindowStyle Hidden powershell -ArgumentList "
-            f"'-NoProfile','-Command','winremote-mcp serve --http --host {bind} --port {int(port)}{keyarg}'"
+            f"'-NoProfile','-Command','winremote-mcp serve --http --host {bind} --port {int(port)}'"
         )
-        r = elevation.run_in_user_session(t, launch, timeout=60)
+        env = {"WINREMOTE_AUTH_KEY": auth_key} if auth_key else None
+        r = elevation.run_in_user_session(t, launch, timeout=60, env=env)
         prog.report(100, "UI agent deployed")
         h = ctx.resolve(host)
         if loopback:

@@ -198,19 +198,30 @@ def build_zip(s: Scan, dest_zip: str, *, progress=None) -> int:
     added, so a caller can surface "zipping 40%" on a big tree.
     """
     done = 0
-    with zipfile.ZipFile(dest_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-        for e in s.files:
-            try:
-                z.write(e.abs_path, e.rel_path)
-            except OSError:
-                s.unreadable.append(e.rel_path)
-                continue
-            done += e.size
-            if progress is not None:
+    # Create owner-only (0600) so a synced ZIP isn't readable by other local users while
+    # it sits in the shared temp directory (POSIX; ignored on Windows).
+    fd = os.open(dest_zip, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        if os.name == "posix":
+            os.chmod(dest_zip, 0o600)
+        zf = os.fdopen(fd, "w+b")
+    except Exception:
+        os.close(fd)
+        raise
+    with zf:
+        with zipfile.ZipFile(zf, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+            for e in s.files:
                 try:
-                    progress(done, s.total_bytes)
-                except Exception:  # noqa: BLE001 — progress must never break the zip
-                    pass
-        for d in s.empty_dirs:
-            z.writestr(d.rstrip("/") + "/", b"")
+                    z.write(e.abs_path, e.rel_path)
+                except OSError:
+                    s.unreadable.append(e.rel_path)
+                    continue
+                done += e.size
+                if progress is not None:
+                    try:
+                        progress(done, s.total_bytes)
+                    except Exception:  # noqa: BLE001 — progress must never break the zip
+                        pass
+            for d in s.empty_dirs:
+                z.writestr(d.rstrip("/") + "/", b"")
     return os.path.getsize(dest_zip)

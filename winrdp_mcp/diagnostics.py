@@ -43,7 +43,8 @@ def _try_winrm_auth(h: Host, auth: str, timeout: float = 15.0) -> dict:
         s = winrm.Session(
             f"{scheme}://{h.host}:{port}/wsman",
             auth=(user, h.password), transport=auth,
-            server_cert_validation="ignore",
+            # Honor the host's configured TLS posture instead of always disabling validation.
+            server_cert_validation=getattr(h, "winrm_cert_validation", "ignore"),
         )
         r = s.run_ps("$env:COMPUTERNAME")
         if r.status_code == 0:
@@ -107,7 +108,17 @@ def diagnose(h: Host) -> dict:
     #    which one WOULD work.
     attempts = []
     primary = (h.winrm_auth or "ntlm").lower()
-    order = [primary] + [a for a in ("ntlm", "basic") if a != primary]
+    order = [primary]
+    for a in ("ntlm", "basic"):
+        if a == primary:
+            continue
+        # Never probe Basic as a fallback over plain HTTP: Basic sends the password in a
+        # reversible header, and an on-path attacker could force the primary NTLM attempt
+        # to fail just to capture it. Over HTTPS, or if the operator explicitly configured
+        # winrm_auth='basic', probing it is fine.
+        if a == "basic" and not h.use_ssl:
+            continue
+        order.append(a)
     winrm_ok = False
     for auth in order:
         res = _try_winrm_auth(h, auth)

@@ -118,17 +118,73 @@ def as_list(value: Any) -> list:
     return [value]
 
 
+# PowerShell's tokenizer treats Unicode "smart" single quotes as string delimiters, not
+# content. Doubling each one is PowerShell's own escape inside a single-quoted literal.
+# (The double-quote family U+201C-U+201E is literal inside a single-quoted string, so it
+# must NOT be doubled — that would change the value.)
+_PS_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+
+
 def ps_string(value: str) -> str:
     """Quote a Python string as a PowerShell single-quoted literal."""
-    return "'" + str(value).replace("'", "''") + "'"
+    s = str(value)
+    for q in _PS_SINGLE_QUOTES:
+        s = s.replace(q, q * 2)
+    return "'" + s + "'"
 
 
-def ensure_remote_dirs() -> str:
-    """Snippet ensuring the winrdp working directories exist on the box."""
-    from .config import REMOTE_ROOT, REMOTE_TMP, REMOTE_TOOLS
+def _harden_dir_statement(admin_sid: str = "S-1-5-32-544") -> str:
+    """PowerShell statement that makes ``$d`` owned by Administrators and readable/writable
+    ONLY by SYSTEM + Administrators (inheritable, inheritance disabled/removed).
 
+    Taking ownership matters: a local user who pre-created the directory before us is its
+    owner, and a Windows owner keeps implicit WRITE_DAC/READ_CONTROL even after a DACL
+    change — so a DACL-only fix could still be undone by them. ``icacls /setowner`` must
+    succeed; the caller runs this with an elevated token.
+    """
     return (
-        f"foreach($d in @({ps_string(REMOTE_ROOT)},{ps_string(REMOTE_TOOLS)},"
-        f"{ps_string(REMOTE_TMP)})){{if(-not(Test-Path $d)){{"
-        "New-Item -ItemType Directory -Path $d -Force|Out-Null}}"
+        "$__f=[System.Security.AccessControl.FileSystemRights]::FullControl;"
+        "$__i=[System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit';"
+        "$__t=[System.Security.AccessControl.AccessControlType]::Allow;"
+        "$__a=New-Object System.Security.AccessControl.DirectorySecurity;"
+        "$__a.SetAccessRuleProtection($true,$false);"
+        f"& icacls $d /setowner '*{admin_sid}' /Q *> $null;"
+        "if($LASTEXITCODE -ne 0){throw \"setowner failed for $d (rc=$LASTEXITCODE)\"};"
+        f"foreach($__s in @('S-1-5-18','{admin_sid}')){{"
+        "$__a.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule("
+        "(New-Object System.Security.Principal.SecurityIdentifier($__s)),$__f,$__i,'None',$__t)))};"
+        "Set-Acl -LiteralPath $d -AclObject $__a"
+    )
+
+
+def ensure_remote_dirs(*, require_admin: bool = False) -> str:
+    """Snippet ensuring the winrdp working directories exist on the box, hardened.
+
+    All four server-managed directories (root/tools/tmp/secure) are locked to SYSTEM +
+    Administrators (owner Administrators, protected DACL, no inherited users ACE). This
+    closes the ProgramData pre-creation / swap vector for SYSTEM scheduled tasks and cached
+    executables (nssm). Interactive-user scripts are placed in a per-run subdirectory with
+    its own narrowly-scoped ACL by :func:`winrdp_mcp.elevation.run_in_user_session`.
+
+    When the caller is not an elevated administrator (e.g. a local non-elevated session),
+    it only creates the directories: a non-admin cannot change their owner/DACL, and the
+    caller cannot register SYSTEM tasks either. Callers that are about to stage secrets or
+    run as SYSTEM pass ``require_admin=True`` so the script fails closed instead of leaving
+    a directory with inherited ACLs.
+    """
+    from .config import REMOTE_ROOT, REMOTE_SECURE, REMOTE_TMP, REMOTE_TOOLS
+
+    dirs = [REMOTE_ROOT, REMOTE_TOOLS, REMOTE_TMP, REMOTE_SECURE]
+    loop = (
+        f"foreach($d in @({','.join(ps_string(x) for x in dirs)})){{"
+        "if(-not(Test-Path -LiteralPath $d)){"
+        "New-Item -ItemType Directory -Path $d -Force|Out-Null};"
+    )
+    if require_admin:
+        return "$ErrorActionPreference='Stop';" + loop + _harden_dir_statement() + "}"
+    return (
+        "$ErrorActionPreference='Stop';"
+        "$__adm=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]"
+        "::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator);"
+        + loop + "if($__adm){" + _harden_dir_statement() + "}}"
     )

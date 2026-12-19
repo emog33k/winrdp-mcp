@@ -199,6 +199,7 @@ def _try_winrm(h: Host, use_ssl: bool) -> Optional[WinRMTransport]:
             port=h.winrm_https_port if use_ssl else h.winrm_port,
             auth=h.winrm_auth, domain=h.domain,
             cert_validation=getattr(h, "winrm_cert_validation", "ignore"),
+            ssh_host_key_policy=getattr(h, "ssh_host_key_policy", "auto"),
         )
         if t.probe():
             return t
@@ -230,7 +231,8 @@ def open_transport(h: Host) -> Transport:
         # Prefer HTTP 5985 (NTLM already encrypts the payload, and it's the fast, standard
         # path); only try HTTPS 5986 first when the host explicitly opts into SSL.
         if h.use_ssl:
-            order += [("winrm_https", True), ("winrm_http", False)]
+            # Explicit HTTPS opt-in: never downgrade to plain HTTP after a TLS/cert failure.
+            order += [("winrm_https", True)]
         else:
             order += [("winrm_http", False), ("winrm_https", True)]
     if h.transport in ("auto", "ssh"):
@@ -327,9 +329,13 @@ def provision(h: Host, *, enable_ssh: bool = False, allow_wmi_bootstrap: bool = 
         h.resolved_transport = "local"
         return rep
 
-    # Rung 1: WinRM already up (prefer HTTP unless the host opts into SSL)
+    # Rung 1: WinRM already up (prefer HTTP unless the host opts into SSL). An explicit
+    # use_ssl=True must not silently fall back to plain HTTP.
     _p(15, "trying WinRM")
-    t = _try_winrm(h, h.use_ssl) or _try_winrm(h, not h.use_ssl)
+    if h.use_ssl:
+        t = _try_winrm(h, True)
+    else:
+        t = _try_winrm(h, False) or _try_winrm(h, True)
     if t:
         rep.transport = "winrm"
         rep.winrm_enabled = True
@@ -365,7 +371,8 @@ def provision(h: Host, *, enable_ssh: bool = False, allow_wmi_bootstrap: bool = 
             rep.winrm_enabled = True
             rep.actions.append("winrm-enabled-via-ssh")
         # Prefer WinRM now if it came up (probe it rather than trusting the port scan).
-        t2 = _try_winrm(h, False) if rep.winrm_enabled else None
+        # Respect an explicit SSL requirement — never downgrade to HTTP.
+        t2 = (_try_winrm(h, True) if h.use_ssl else _try_winrm(h, False)) if rep.winrm_enabled else None
         if t2:
             s.close()
             rep.transport = "winrm"
@@ -398,7 +405,7 @@ def provision(h: Host, *, enable_ssh: bool = False, allow_wmi_bootstrap: bool = 
         try:
             _cold_start_wmi(h, rep, enable_basic)
             if rep.winrm_enabled:
-                t3 = _try_winrm(h, False)
+                t3 = _try_winrm(h, True) if h.use_ssl else _try_winrm(h, False)
                 if t3:
                     rep.transport = "winrm"
                     harden_ok = _harden_winrm(t3, rep, enable_basic)

@@ -44,9 +44,11 @@ def scripts_dir() -> Path:
 REMOTE_ROOT = r"C:\ProgramData\winrdp-mcp"
 REMOTE_TOOLS = REMOTE_ROOT + r"\tools"
 REMOTE_TMP = REMOTE_ROOT + r"\tmp"
-# Locked to SYSTEM + Administrators only (see context._stage_secrets). Used for transient
-# secret files so a non-admin local user can't read them. REMOTE_TMP is intentionally left
-# user-writable because run_in_user_session writes its output there as the interactive user.
+# All managed dirs are hardened by ps.ensure_remote_dirs to owner Administrators with a
+# protected DACL granting only SYSTEM + Administrators. REMOTE_SECURE holds transient secret
+# files and SYSTEM-run staged scripts; REMOTE_TOOLS holds cached helpers (nssm, staged
+# tools). Interactive-session scripts get a per-run subdirectory under REMOTE_TMP with an
+# ACL scoped to the interactive user (elevation.run_in_user_session).
 REMOTE_SECURE = REMOTE_ROOT + r"\secure"
 
 # Default WinRM ports.

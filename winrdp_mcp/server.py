@@ -50,14 +50,14 @@ needs it. For a rare one-off, prefer run_powershell over enabling a whole group.
 # Read-only tools: never mutate box state. Safe to auto-run.
 READONLY = {
     "list_hosts", "test_host", "system_info", "performance", "event_log", "screenshot",
-    "file_list", "file_read", "file_search", "file_hash", "file_download", "get_acl",
+    "file_list", "file_read", "file_search", "file_hash", "get_acl",
     "list_services", "service_info", "list_processes", "process_details", "list_tasks",
     "list_users", "firewall_rules",
     "reg_read", "uac_get", "list_staged_tools", "rdp_status", "rdp_sessions",
     "net_info", "ping", "port_check", "net_connections", "port_proxy_list",
     "cim_query", "hotfixes", "defender_status", "defender_exclusions", "defender_quarantine",
     "env_get", "list_startup",
-    "list_installed_software", "rdp_connection_file", "list_windows", "ui_find",
+    "list_installed_software", "list_windows", "ui_find",
     "wait_for_port", "wait_for_service", "wait_for_process", "wait_for_file",
     "wait_for_window", "tail_file", "ocr_screen", "record_screen", "port_forward_list",
     "health_report", "whoami_priv", "failed_logons", "list_open_ports",

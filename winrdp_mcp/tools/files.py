@@ -429,8 +429,10 @@ def register(mcp, ctx) -> None:
             return {"ok": False, "error": f"nothing to sync: every file under {local_path} "
                                           f"was excluded", **manifest}
 
-        tmp_base = os.path.join(tempfile.gettempdir(), "winrdp_sync_" + binascii.hexlify(os.urandom(4)).decode())
-        zip_path = tmp_base + ".zip"
+        # mkstemp creates an unpredictable owner-only file (mode 0600 on POSIX) — no temp-dir
+        # name/symlink race, and other local users can't read the archive while it's built.
+        fd, zip_path = tempfile.mkstemp(prefix="winrdp_sync_", suffix=".zip")
+        os.close(fd)
         try:
             prog.report(5, f"zipping {scan.file_count} files ({scan.total_mb} MB)")
             t0 = time.time()

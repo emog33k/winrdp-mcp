@@ -251,34 +251,31 @@ class Context:
         This keeps a plaintext secret (a new account password) OUT of the script body — and
         therefore off the target's process command line / Event 4688, where an inline
         ``ConvertTo-SecureString '<pw>'`` would otherwise persist. The file lives in
-        REMOTE_TMP (locked to SYSTEM+Administrators by ensure_remote_dirs) and is deleted in
-        a finally. Residual: over pure WinRM with no SMB/SFTP fast channel, the upload itself
-        transits a command line transiently; a fast channel avoids even that.
+        REMOTE_SECURE (owner Administrators, locked to SYSTEM+Administrators by
+        ensure_remote_dirs) and is deleted in a finally. upload_sensitive avoids putting
+        base64 chunks on the command line even on the pure-WinRM chunked fallback.
         """
-        # Ensure the secure dir exists and is locked to SYSTEM + Administrators only (SIDs are
-        # locale-independent). ProgramData is world-readable by default; this dir is not.
-        try:
-            t.run_ps(
-                f"$s={ps.ps_string(REMOTE_SECURE)};"
-                "if(-not(Test-Path $s)){New-Item -ItemType Directory -Path $s -Force|Out-Null};"
-                "& icacls $s /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' 2>$null|Out-Null",
-                timeout=30,
-            )
-        except Exception:  # noqa: BLE001 — worst case the dir keeps default (still deleted after)
-            pass
+        # Fail closed: ensure REMOTE_SECURE exists with the restrictive owner + DACL before
+        # any secret is uploaded. A warning-and-continue here was a local information leak.
+        r = t.run_ps(ps.ensure_remote_dirs(require_admin=True), timeout=60)
+        r.raise_for_status("prepare secure dir")
         prelude: list[str] = []
         paths: list[str] = []
-        for name, value in secrets.items():
-            log.register_secret(str(value))
-            rid = binascii.hexlify(os.urandom(6)).decode()
-            p = f"{REMOTE_SECURE}\\winrdp_sec_{rid}.b64"
-            b64 = base64.b64encode(str(value).encode("utf-8")).decode("ascii")
-            t.upload(b64.encode("ascii"), p)
-            paths.append(p)
-            prelude.append(
-                f"${name}=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("
-                f"(Get-Content -LiteralPath {ps.ps_string(p)} -Raw)));"
-            )
+        try:
+            for name, value in secrets.items():
+                log.register_secret(str(value))
+                rid = binascii.hexlify(os.urandom(6)).decode()
+                p = f"{REMOTE_SECURE}\\winrdp_sec_{rid}.b64"
+                b64 = base64.b64encode(str(value).encode("utf-8")).decode("ascii")
+                paths.append(p)  # record before upload so a partial failure gets cleaned up
+                t.upload_sensitive(b64.encode("ascii"), p)
+                prelude.append(
+                    f"${name}=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("
+                    f"(Get-Content -LiteralPath {ps.ps_string(p)} -Raw)));"
+                )
+        except Exception:
+            self._cleanup_paths(t, paths)
+            raise
         return "".join(prelude), paths
 
     def _cleanup_paths(self, t: Transport, paths: list[str]) -> None:

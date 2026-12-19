@@ -15,6 +15,7 @@ from typing import Optional
 from .. import ps
 from ..config import REMOTE_TMP
 from ..progress import Context, Progress
+from . import _validate as V
 
 
 def _rid(ext: str) -> str:
@@ -27,6 +28,33 @@ def _rid_posix(ext: str) -> str:
 
 def _is_posix(transport) -> bool:
     return bool(getattr(transport, "is_posix", lambda: False)())
+
+
+_PIP_BAD = set(";|&`$\"'\\\r\n\t\x00(){}")
+
+
+def _pip_tokens(packages: str) -> list[str]:
+    """Split a comma/space-separated package list and validate each token.
+
+    Tokens are also quoted individually by the caller; validation rejects pip options
+    (leading ``-``) and shell/quoting metacharacters so a package argument can never
+    turn into an extra command on the managed host.
+    """
+    tokens = [p.strip() for p in (packages or "").replace(",", " ").split() if p.strip()]
+    for tok in tokens:
+        if tok.startswith("-"):
+            raise V.ValidationError(f"pip option not allowed as a package: {tok!r}")
+        if any(ch in _PIP_BAD for ch in tok):
+            raise V.ValidationError(f"invalid package spec: {tok!r}")
+    return tokens
+
+
+def _ps_pip_args(packages: str) -> str:
+    return " ".join(ps.ps_string(t) for t in _pip_tokens(packages))
+
+
+def _sh_pip_args(packages: str) -> str:
+    return " ".join(shlex.quote(t) for t in _pip_tokens(packages))
 
 
 def register(mcp, ctx) -> None:
@@ -76,11 +104,11 @@ def register(mcp, ctx) -> None:
                     "error": "Python not found on the box and could not be installed. "
                              "Call ensure_runtime or install manually."}
 
-        pkgs = " ".join(p.strip() for p in pip.replace(",", " ").split() if p.strip())
         if posix:
-            if pkgs:
+            sh_pkgs = _sh_pip_args(pip)
+            if sh_pkgs:
                 t.run_sh(f"{shlex.quote(py)} -m pip install --disable-pip-version-check "
-                         f"-q {pkgs}", timeout=timeout).raise_for_status("pip install")
+                         f"-q {sh_pkgs}", timeout=timeout).raise_for_status("pip install")
             remote = _rid_posix("py")
             t.upload(code.encode("utf-8"), remote)
             runner = f"{shlex.quote(py)} {shlex.quote(remote)} {args}".strip()
@@ -93,8 +121,9 @@ def register(mcp, ctx) -> None:
             finally:
                 t.run_sh(f"rm -f {shlex.quote(remote)}", timeout=30)
 
-        if pkgs:
-            t.run_ps(f"& {ps.ps_string(py)} -m pip install --disable-pip-version-check -q {pkgs}",
+        ps_pkgs = _ps_pip_args(pip)
+        if ps_pkgs:
+            t.run_ps(f"& {ps.ps_string(py)} -m pip install --disable-pip-version-check -q {ps_pkgs}",
                      timeout=timeout).raise_for_status("pip install")
 
         remote = _rid("py")
@@ -133,13 +162,14 @@ def register(mcp, ctx) -> None:
         py = _find_python(t)
         if not py:
             return {"error": "Python not found; call ensure_runtime first"}
-        pkgs = " ".join(p.strip() for p in packages.replace(",", " ").split() if p.strip())
-        prog.report(10, f"pip installing {pkgs} (can take a while)")
+        prog.report(10, f"pip installing {packages} (can take a while)")
         if _is_posix(t):
-            r = t.run_sh(f"{shlex.quote(py)} -m pip install --disable-pip-version-check {pkgs}",
+            sh_pkgs = _sh_pip_args(packages)
+            r = t.run_sh(f"{shlex.quote(py)} -m pip install --disable-pip-version-check {sh_pkgs}",
                          timeout=timeout)
         else:
-            r = t.run_ps(f"& {ps.ps_string(py)} -m pip install --disable-pip-version-check {pkgs}",
+            ps_pkgs = _ps_pip_args(packages)
+            r = t.run_ps(f"& {ps.ps_string(py)} -m pip install --disable-pip-version-check {ps_pkgs}",
                          timeout=timeout)
         prog.report(100, "pip install finished")
         return {"python": py, "stdout": r.stdout[-4000:], "stderr": r.stderr[-1000:], "rc": r.rc}
