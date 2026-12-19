@@ -162,6 +162,15 @@ session already holds a high-integrity full token, so `is_elevated()` returns tr
 elevated ops run **directly** — no scheduled task and no staged `.ps1` at all. The temp-file
 exposure above applies specifically to the filtered-token fallback (SSH, non-elevated local).
 
+**Encoded/safe transfers on the target.** `write_encoded` and `file_upload(safe_transfer=True)`
+decode into a sibling temp (`<dest>.winrdp_dec_<rand>.tmp`), verify SHA-256, then move it into
+place and remove the temp; the encoded `.enc` file remains on disk unless
+`cleanup_encoded=True` (or is removed by the caller). A local administrator could observe
+these transient files, and the encoding (`xor`/`base64`/`gzip`/`gzip+xor`) is obfuscation for
+Defender quarantine avoidance, **not** encryption — the data is fully recoverable by anything
+that can read the box, and the decoded destination persists as normal. Do not rely on
+`safe_transfer` as a confidentiality control.
+
 None of these secrets are ever returned to the model, and known values are scrubbed from logs
 by exact match. To remove the operator-side RDP credential afterward:
 
@@ -212,6 +221,27 @@ permissive and should be tightened for anything on an untrusted network.
   operator's `known_hosts` are accepted; an unknown or changed key is refused. Pre-populate
   `known_hosts` out of band.
 
+### Controller HTTP transfer server (`file_upload(channel="http")`)
+
+With SMB/SFTP unavailable and chunked WinRM slow, `file_upload` can start a temporary
+single-file HTTP server on the **controller** and have the target pull the file:
+
+- **Single secret path.** Only `/x/<token>` (random per-transfer `secrets.token_urlsafe(24)`)
+  is served; any other path returns 404. `Range`/206 responses support resume, and the box
+  verifies SHA-256 before moving the file into place. The server stops in a `finally`.
+- **Narrow bind by default.** Unless overridden, the listener binds the operator interface IP
+  routed to the target (loopback for local targets), not `0.0.0.0`. `WINRDP_HTTP_TRANSFER_BIND`
+  / per-call `http_bind` can select another address; an explicit wildcard is honored but
+  exposes the token path on every interface, so use it only on an isolated network. The
+  token also travels in the URL path, so untrusted intermediaries could log it.
+- **Plain HTTP and firewall.** The endpoint is HTTP (no TLS); treat it like a management link.
+  The target needs outbound reach to the controller port. `allow_firewall=True` adds a
+  temporary inbound Windows Firewall rule on the operator scoped to the target IP when
+  possible and removes it on exit; if cleanup fails, remove the named rule manually.
+- **`safe_transfer` / `write_encoded`.** Payload encodings are obfuscation, not encryption —
+  see Section 4. They avoid raw-file quarantine but do not protect data from the target or
+  anyone who can read it.
+
 ### Summary
 
 | Setting | Default | Production |
@@ -220,6 +250,9 @@ permissive and should be tightened for anything on an untrusted network.
 | `winrm_cert_validation` | `ignore` | `validate` |
 | SSH `ssh_host_key_policy` | `auto` (TOFU) | `reject` (known_hosts only) |
 | WinRM transport | HTTP 5985 | HTTPS 5986 (`--ssl`) |
+| HTTP transfer bind | auto = operator interface routed to the target | keep default; avoid wildcard/`0.0.0.0` |
+| Audit log | `audit.log` on (`WINRDP_AUDIT_LOG=0` disables) | retained/rotated; metadata only, no raw args |
+| Tool metrics | off (`WINRDP_TOOL_METRICS=1` opt-in) | enable only while profiling; sizes/hashes only |
 
 ## 6. The enable-WinRM provisioning script
 
@@ -278,7 +311,7 @@ possibly-elevated command line. Where a value is both quoted and validated (e.g.
 
 ### Per-tool allowlist / blocklist
 
-The 144 tools can be narrowed at startup via a **profile** (`WINRDP_PROFILE=admin|rdp|core`) or per-tool environment variables (`winrdp_mcp/server.py`):
+The 169 tools (168 across 17 modules + `batch`) can be narrowed at startup via a **profile** (`WINRDP_PROFILE=full|dynamic|admin|rdp|core`) or per-tool environment variables (`winrdp_mcp/server.py`):
 
 ```powershell
 # Register ONLY these tools (everything else is not exposed to the client):
@@ -297,15 +330,21 @@ minimum surface it needs.
 ### Read-only / destructive annotations
 
 Every tool carries MCP safety annotations. Read-only tools (e.g. `list_hosts`, `system_info`,
-`file_read`, `rdp_status`) are marked `readOnlyHint=True, destructiveHint=False`. Destructive
-tools (`remove_host`, `file_delete`, `reboot`, `reboot_and_wait`, `power_action`,
-`kill_process`, `user_delete`, `service_delete`, `reg_delete`, `firewall_delete`,
-`rdp_disable`, `clear_event_log`, `uninstall_software`, `defender_realtime`, `task_delete`,
-`cleanup_staged`, `rdp_logoff_session`, `port_proxy_delete`, `install_rdp_wrapper`,
-`uac_set`, `rdp_connect_to_console`, `rdp_set_port`) are marked `destructiveHint=True` so an
-MCP client can gate them behind confirmation automatically. Mutating-but-not-destructive
-tools (create/set/start) are neither. Keep destructive-action confirmation enabled in your
-client.
+`file_read`, `rdp_status`, `baseline_diff`, `defender_events`) are marked
+`readOnlyHint=True, destructiveHint=False`. Destructive tools (`remove_host`, `file_delete`,
+`reboot`, `reboot_and_wait`, `power_action`, `kill_process`, `user_delete`, `service_delete`,
+`reg_delete`, `firewall_delete`, `rdp_disable`, `clear_event_log`, `uninstall_software`,
+`defender_realtime`, `task_delete`, `cleanup_staged`, `rdp_logoff_session`,
+`port_proxy_delete`, `install_rdp_wrapper`, `uac_set`, `rdp_connect_to_console`,
+`rdp_set_port`, `baseline_restore`, `defender_exclusions_set`) are marked
+`destructiveHint=True` so an MCP client can gate them behind confirmation automatically.
+Mutating-but-not-destructive tools (create/set/start, including the `batch` meta-tool) are
+neither. Tools that stay inside the target box also set `openWorldHint=False`; the rest are
+open-world. Keep destructive-action confirmation enabled in your client, or set
+`WINRDP_CONFIRM_DESTRUCTIVE=1` for server-side MCP elicitation confirmation. Note that
+destructive tools invoked *inside* `batch` are not individually elicitation-gated — do not
+batch them when you rely on that server-side prompt. `WINRDP_TOOL_TITLES=1` only restores
+cosmetic human titles in annotations; annotations themselves are always present.
 
 ## 9. Hardening checklist
 
@@ -314,8 +353,18 @@ Before pointing winrdp-mcp at anything beyond a disposable lab box:
 - [ ] **Set `WINRDP_VAULT_KEY`** to a passphrase from a secret store, so the encryption key is
       never persisted next to `inventory.json`. Do not rely on the on-disk `vault.key` where
       ciphertext and key sit together.
-- [ ] **Protect `WINRDP_HOME`** (`inventory.json`, and `vault.key` if used) with owner-only
-      ACLs; treat the directory as a secret store. Exclude it from broad backups/sync.
+- [ ] **Protect `WINRDP_HOME`** (`inventory.json`, `vault.key` if used, `baselines/`, and the
+      default `audit.log`/metrics files) with owner-only ACLs; treat the directory as a
+      secret store. Exclude it from broad backups/sync, and prune baseline snapshots (which
+      can include command lines and backed-up target files) when no longer needed.
+- [ ] **Review telemetry/context settings.** `audit.log` records tool name/host/outcome/
+      duration metadata (never raw args) by default — disable with `WINRDP_AUDIT_LOG=0` if not
+      permitted. Keep `WINRDP_TOOL_METRICS` off outside profiling. Output caps
+      (`WINRDP_DEFAULT_MAX_OUTPUT`) and monitor caps (`WINRDP_MONITOR_MAX_PROCESSES`/
+      `WINRDP_MONITOR_MAX_CONNECTIONS`) bound what a noisy target can return to the model.
+- [ ] **Keep the HTTP transfer bind narrow.** Do not set wildcard
+      `WINRDP_HTTP_TRANSFER_BIND`/`http_bind` on untrusted networks; the one-shot server is
+      plain HTTP with a token in the URL path.
 - [ ] **Move WinRM to HTTPS 5986** (`add-host ... --ssl`) with a certificate from a trusted
       CA, and set `winrm_cert_validation="validate"` on each host.
 - [ ] **Set `ssh_host_key_policy="reject"`** and pre-populate the operator's `known_hosts`

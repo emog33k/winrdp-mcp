@@ -30,7 +30,7 @@ The complete catalog of every tool exposed by the `winrdp-mcp` FastMCP server. E
 
 ## Safety classification
 
-Every tool carries an MCP `ToolAnnotations` safety hint, assigned from the `READONLY` and `DESTRUCTIVE` sets in `winrdp_mcp/server.py`. All tools also get `openWorldHint=True` (they act on external systems). MCP clients (Claude / Claude Code) use these hints to decide what to auto-run versus gate behind confirmation.
+Every tool carries an MCP `ToolAnnotations` safety hint, assigned from the `READONLY` and `DESTRUCTIVE` sets in `winrdp_mcp/server.py`. `openWorldHint` is `False` for tools whose reach stays inside the target box (`CLOSED_WORLD`) and `True` for everything else; `idempotentHint=True` is set for idempotent tools (`IDEMPOTENT`). Human-readable annotation titles are omitted by default to save schema tokens; set `WINRDP_TOOL_TITLES=1` to include them. MCP clients (Claude / Claude Code) use these hints to decide what to auto-run versus gate behind confirmation. The `full` profile has 56 read-only, 29 destructive, and 84 mutating tools (including `batch`).
 
 | Class | Annotation | Meaning |
 | --- | --- | --- |
@@ -1371,6 +1371,7 @@ Beyond tools, the server exposes MCP **prompts** (user-invoked workflows) and **
 | --- | --- | --- |
 | `provision_and_harden` | `host, username="Administrator", password="", alias=""` | Bring a new box under management and lock it down, step by step. |
 | `diagnose_box` | `host=""` | Gather health evidence and give a prioritized root-cause summary. |
+| `fix_connection` | `host=""` | Figure out why a box won't connect (proxy/VPN, auth scheme, firewall) via `diagnose_host` and get it working. |
 | `security_audit` | `host=""` | Read-only posture review → risk-ranked findings with remediations. |
 | `setup_dev_box` | `host="", runtimes="python,node,git"` | Install runtimes/tools and verify a working dev environment. |
 | `open_service_locally` | `host, remote_port, note=""` | Reach a box's loopback service from your machine over an SSH tunnel. |

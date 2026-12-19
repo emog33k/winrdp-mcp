@@ -328,6 +328,7 @@ All configuration is via environment variables (set them in the `env` block of y
 | `WINRDP_ENABLED_TOOLS` | CSV allowlist — if set, **only** these tools are registered. |
 | `WINRDP_DISABLED_TOOLS` | CSV blocklist — these tools are skipped (e.g. `reboot,file_delete`). |
 | `WINRDP_WINRM_OP_TIMEOUT` | WinRM per-operation timeout in seconds (default `180`; read timeout is derived as `+30`). |
+| `WINRDP_DEFAULT_WINRM_AUTH` | Default WinRM auth for hosts registered with empty `winrm_auth` (default `ntlm`; `basic` for proxy/VPN setups that break NTLM). |
 | `WINRDP_DEFAULT_MAX_OUTPUT` | Default server-side stdout/stderr cap in characters for script/cmd runners and file execute (default `50000`; `0` disables; per-call `max_output=-1` = unlimited). |
 | `WINRDP_MONITOR_MAX_PROCESSES` | Default cap on tracked processes returned by monitor tools (default `500`; `0` = unlimited). |
 | `WINRDP_MONITOR_MAX_CONNECTIONS` | Default cap on tracked TCP/UDP endpoints returned by monitor tools (default `500`; `0` = unlimited). |
@@ -373,8 +374,8 @@ Full threat model, credential-vault internals, log redaction, argument-injection
 | **[docs/PREPARE-SERVER.md](docs/PREPARE-SERVER.md)** | Taking a fresh cloud/VDS/dedicated box from locked-down to managed: provider firewalls, cold-start options, RDP hardening, verification, sizing. |
 | **[docs/PRODUCTION.md](docs/PRODUCTION.md)** | Running safely at scale: install options, vault, transport hardening, allow/block lists, observability, reliability, fleet management, background-service setup, checklist. |
 | **[docs/SECURITY.md](docs/SECURITY.md)** | Threat model, trust boundary, credential handling, transport/MITM, the enable-WinRM script, argument-injection defense, hardening checklist. |
-| **[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)** | Symptom → cause → fix for the failure modes you actually hit (provision failures, connection drops, slow elevation, Python/Node install, SSH banner, 5986 certs, MCP registration). |
-| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Internal map for contributors: transports → PowerShell marshaling → provisioning → elevation → context → vault → tooling → server assembly. |
+| **[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)** | Symptom → cause → fix for the failure modes you actually hit (provision failures, proxy/NTLM auth, connection drops, slow elevation, Python/Node install, SSH banner, 5986 certs, output/monitor caps, file transfers, MCP registration). |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Internal map for contributors: transports → PowerShell marshaling → provisioning → elevation → context → vault → tooling → transfer/monitoring/baselines/token auditing → server assembly. |
 | **[docs/TOOLS.md](docs/TOOLS.md)** | The complete reference for all 169 tools — signatures, parameters, defaults, and safety class. |
 
 ---

@@ -254,23 +254,56 @@ Set-Item   WSMan:\localhost\Service\Auth\Basic       -Value $false
 Set-NetFirewallRule -Name 'WINRM-HTTPS-In-5986' -RemoteAddress 10.20.0.0/24
 ```
 
+### HTTP transfer pull server (`file_upload(channel="http")`)
+
+When SMB/SFTP are blocked and chunked WinRM is too slow, `file_upload` can have the target
+pull the file from a **one-shot HTTP server on the controller**:
+
+- It serves only the secret path `/x/<token>` (random `secrets.token_urlsafe(24)` token per
+  transfer, 404 for everything else), supports `Range`/206 resume and optional gzip, verifies
+  SHA-256 on the box, and shuts down in a `finally`.
+- By default it binds **only the operator interface IP routed to the target** (loopback for
+  a local target), never `0.0.0.0`. Override with per-call `http_bind` or
+  `WINRDP_HTTP_TRANSFER_BIND`; an explicit wildcard is respected but should be reserved for
+  isolated lab networks. `http_host` changes the advertised URL host; `http_port` /
+  `WINRDP_HTTP_TRANSFER_PORT` pin the port (default ephemeral).
+- The box must be able to reach that controller port **outbound**; the operator firewall
+  must allow it. `allow_firewall=True` adds a temporary inbound Windows Firewall rule on the
+  operator scoped to the target IP where possible and removes it afterward.
+- The transfer is plain HTTP with token-in-path authentication — fine on a trusted
+  management link or loopback/tunnel, but do not expose it across an untrusted network. Route
+  through SMB/SFTP/SSH or an isolated network if that threat matters.
+
+`safe_transfer=True` / `write_encoded` encode the payload (`xor`/`base64`/`gzip`/`gzip+xor`)
+and decode atomically on the box after SHA-256 verification, keeping the raw bytes out of
+Defender's path during staging. Treat this as obfuscation for transit/quarantine avoidance,
+not encryption or a security boundary; the box still receives the decoded file.
+
 ---
 
 ## 4. Least privilege: tool allow/block lists
 
-The server registers **144 tools**. In production, expose only what the operator actually
-needs. Start with a **profile**, then fine-tune with two CSV env vars that gate registration
+The server registers **169 tools** (168 across 17 modules plus the `batch` meta-tool). In
+production, expose only what the operator actually needs. Start with a **profile**, then
+fine-tune with two CSV env vars that gate registration
 (`winrdp_mcp/server.py::_install_tool_wrapper`):
 
 | Variable | Semantics |
 |----------|-----------|
-| `WINRDP_PROFILE` | Curated module set: `full` (144), `admin` (117), `rdp` (104), `core` (87). Applied first. |
+| `WINRDP_PROFILE` | Curated module set: `full` (169), `admin` (134), `rdp` (113), `core` (95), or `dynamic` (48 start tools + `list_toolsets`/`enable_toolset`/`disable_toolset` so the model loads `files`, `admin`, `monitor`, `baseline`, … groups on demand; emits `tools/list_changed`). Applied first. |
 | `WINRDP_ENABLED_TOOLS` | **Allowlist.** If set, **only** these tools are registered; everything else is hidden. |
 | `WINRDP_DISABLED_TOOLS` | **Blocklist.** These tools are skipped even if otherwise enabled. |
 
 A skipped tool is **never registered with the MCP client**, so the model cannot see or call
 it (the underlying Python function stays importable internally). Whitespace around names is
-trimmed. If both are set, a tool must be in `ENABLED` **and** not in `DISABLED`.
+trimmed. If both are set, a tool must be in `ENABLED` **and** not in `DISABLED`. The `batch`
+meta-tool still requires each inner tool to be registered, but remember that inner
+destructive calls executed inside `batch` are not individually elicitation-gated when
+`WINRDP_CONFIRM_DESTRUCTIVE=1` — avoid batching destructive calls if you rely on that gate.
+
+`WINRDP_PROFILE=dynamic` is the lowest-context surface; `full` advertises ~27k schema tokens,
+while `dynamic` starts at ~8k and grows only as needed (measure either with
+`winrdp-mcp audit-tokens --profile …`).
 
 **Block the destructive edge** (keep everything else) — a good default for a shared fleet:
 
@@ -314,13 +347,20 @@ Independently of the allowlist, every tool carries MCP `ToolAnnotations`
   Examples: `reboot`, `power_action`, `reboot_and_wait`, `file_delete`, `kill_process`,
   `user_delete`, `service_delete`, `reg_delete`, `firewall_delete`, `rdp_disable`,
   `clear_event_log`, `uninstall_software`, `remove_host`, `install_rdp_wrapper`,
-  `rdp_connect_to_console`.
+  `rdp_connect_to_console`, `baseline_restore`, `defender_exclusions_set`.
 - Everything else is mutating-but-not-destructive (create/set/start).
+
+The `full` profile classifies **56 read-only, 29 destructive, 84 mutating** (including
+`batch`). Tools that only act inside the target box also carry `openWorldHint=False`; the
+rest are open-world. Human-readable annotation titles are omitted by default to keep tool
+schemas small — set `WINRDP_TOOL_TITLES=1` if your client benefits from showing them.
 
 MCP clients (including Claude Code) use `destructiveHint` to **gate those tools behind a
 confirmation prompt** rather than auto-running them. Allowlisting and annotations are
 complementary: annotations ask the human before a dangerous call; the allowlist removes the
-call entirely.
+call entirely. For clients that do not gate on annotations, `WINRDP_CONFIRM_DESTRUCTIVE=1`
+makes the server itself ask for confirmation via MCP elicitation before any destructive tool
+runs (the `batch` caveat above still applies).
 
 ---
 
@@ -351,6 +391,63 @@ export WINRDP_DEBUG=1        # or --debug on the serve/agent command
   fallback warning.
 - **DEBUG** — every `run_ps` (script truncated to 120 chars, newlines flattened); per-exec
   timing and which transport served it; the WinRM endpoint/auth on connect.
+
+### Per-call audit log
+
+The server appends one JSONL record per tool call to `<data dir>/audit.log` by default
+(`WINRDP_HOME` overrides the directory). Each record has `ts`, `tool`, `host` (the `host`
+argument when passed; `null` for active-host calls), `ok`, `duration_ms`, and a redacted
+`error`; **arguments are not logged** because they can carry secrets or payloads. Writes use a lock and never break a tool call if the file is
+unwritable. Disable with `WINRDP_AUDIT_LOG=0` (`false`/`off`/`no` are also accepted), or
+rotate/archive the file under your normal log policy. Example:
+
+```json
+{"ts":"2026-12-20T12:00:00+0000","tool":"run_powershell","host":"vps1","ok":true,"duration_ms":412.7,"error":null}
+```
+
+### Token usage metrics and tool-definition auditing
+
+Tool definitions are sent to the model on every session; runtime results dominate ongoing
+token use. Two opt-in/offline tools let you measure both:
+
+```bash
+# Offline: tokens per tool definition (name, description, input schema, annotations)
+winrdp-mcp audit-tokens --top 30
+winrdp-mcp audit-tokens --profile dynamic         # measure a profile
+winrdp-mcp audit-tokens --output baseline.json    # save a baseline…
+winrdp-mcp audit-tokens --baseline baseline.json  # …and see changes
+```
+
+`audit-tokens` uses `tiktoken` when installed, otherwise a deterministic approximate
+tokenizer; `--json` emits the full report. For runtime cost, opt in with
+`WINRDP_TOOL_METRICS=1` (optionally `WINRDP_TOOL_METRICS_FILE=/path/metrics.jsonl`). The
+server middleware records `tool`, `ok`, `duration_ms`, `output_chars`, `output_tokens`,
+`args_tokens`, a short SHA-1 `args_hash`, and redacted `error` — **no raw arguments or
+results** are stored. Summarize with:
+
+```bash
+winrdp-mcp token-report --top 30        # calls, avg/p95/max output tokens, errors, duplicates
+winrdp-mcp token-report --json          # machine-readable
+```
+
+Use `token-report` to find noisy tools (high p95/max output, error-token share, repeated
+identical calls) and tune `max_output`, `plain_text`, profiles, or prompts. Metrics are only
+written while `WINRDP_TOOL_METRICS=1` is set; disable it when not profiling to avoid log
+growth.
+
+### Output caps and context control
+
+Script/cmd runners cap output server-side by default at **50 000 chars**
+(`WINRDP_DEFAULT_MAX_OUTPUT`; `0` disables the default cap globally). Per call,
+`max_output=0`/omitted uses the server default, a positive value sets an explicit cap,
+and `max_output=-1` requests unlimited output; results report
+`truncated`/`stdout_bytes`/`stderr_bytes`. `plain_text=True` (or `WINRDP_PLAIN_TEXT=1`)
+returns stdout as a plain string instead of a wrapper object. Monitor tools cap their
+process and endpoint lists separately (`WINRDP_MONITOR_MAX_PROCESSES` /
+`WINRDP_MONITOR_MAX_CONNECTIONS`, default 500 each; per-call `max_processes` /
+`max_connections`, `0` = unlimited) and flag `processes_truncated`/`connections_truncated`.
+Together with `WINRDP_PROFILE=dynamic` and the default omission of annotation titles, these
+limits keep a chatty target from flooding the model's context.
 
 ### Secret redaction
 
@@ -464,7 +561,8 @@ reboot_and_wait  host="web1"  timeout=300  force=true
 
 ### Inventory location and backups
 
-The data directory holds `inventory.json` and (if used) `vault.key`. Resolution
+The data directory holds `inventory.json`, (if used) `vault.key`, `audit.log`, optional
+`tool_metrics.jsonl`, and `baselines/<alias>/` snapshot directories. Resolution
 (`winrdp_mcp/config.py`):
 
 - `WINRDP_HOME` if set (use this to place the inventory on a controlled/backed-up volume);
@@ -472,7 +570,7 @@ The data directory holds `inventory.json` and (if used) `vault.key`. Resolution
 - else POSIX: `$XDG_DATA_HOME/winrdp-mcp` or `~/.local/share/winrdp-mcp`.
 
 ```bash
-export WINRDP_HOME=/srv/winrdp        # inventory + key live here
+export WINRDP_HOME=/srv/winrdp        # inventory + key + logs + baselines live here
 ```
 
 **Backup strategy:** back up `inventory.json` on a schedule so a lost operator host doesn't
@@ -480,6 +578,18 @@ lose the fleet definition. If you set `WINRDP_VAULT_KEY` from a secrets manager,
 need to back up `inventory.json` (the key lives elsewhere) — this is the recommended split.
 If you rely on the on-disk `vault.key`, backing it up alongside `inventory.json` recreates
 the ciphertext-plus-co-located-key weakness in your backups too; store them separately.
+
+**Baselines contain host state.** `baseline_save` snapshots live on the controller under
+`<WINRDP_HOME>/baselines/<alias>/`; snapshots include process command lines, scheduled-task
+definitions, users, firewall rules, and (when `backup_files=True`) copies of small files from
+the target, which may contain secrets or sensitive config. Protect this tree like the
+inventory (owner-only ACLs, exclude from broad sync/sharing), and prune old snapshots you no
+longer need. Baseline captures can also be large — control `components`/`paths`/`max_files`
+and backup caps (`backup_max_files`, `backup_max_mb`, `backup_total_mb`).
+
+**Logs and metrics growth.** `audit.log` grows with every tool call; `tool_metrics.jsonl`
+grows while `WINRDP_TOOL_METRICS=1` only. Rotate or archive both under your normal log
+retention policy, and disable metrics when not profiling.
 
 ---
 
@@ -598,11 +708,14 @@ Keep `WINRDP_VAULT_KEY` in the `EnvironmentFile` (mode `600`), not inline in the
 - [ ] **Registration scope chosen** — project scope for a shared team fleet, user scope for a single operator.
 - [ ] **Transport hardened** for internet-facing/untrusted links: HTTPS WinRM (`use_ssl=true`, port 5986, `winrm_cert_validation="validate"`) with a trusted cert; `ssh_host_key_policy="reject"` with a pre-populated `known_hosts`.
 - [ ] **`TrustedHosts` scoped** on targets (not `*`) and the 5985/5986 firewall rule limited to operator source IPs; `AllowUnencrypted`/`Basic` disabled once on HTTPS.
-- [ ] **Least privilege** — `WINRDP_ENABLED_TOOLS` / `WINRDP_DISABLED_TOOLS` set so only needed tools are exposed; destructive tools removed unless required.
-- [ ] **Client confirmation on** for `destructiveHint` tools (default in Claude Code); verified for `reboot`, `file_delete`, `uninstall_software`, etc.
+- [ ] **Least privilege** — `WINRDP_ENABLED_TOOLS` / `WINRDP_DISABLED_TOOLS` (or `WINRDP_PROFILE=dynamic`) set so only needed tools are exposed; destructive tools removed unless required.
+- [ ] **Client confirmation on** for `destructiveHint` tools (default in Claude Code), or server-side `WINRDP_CONFIRM_DESTRUCTIVE=1`; verified for `reboot`, `file_delete`, `uninstall_software`, `baseline_restore`, etc.
+- [ ] **Audit and metrics policy** — `audit.log` covers every call (disable with `WINRDP_AUDIT_LOG=0` if required); `WINRDP_TOOL_METRICS` off unless profiling; `audit-tokens`/`token-report` reviewed as needed; log rotation configured.
+- [ ] **Output/monitor caps** — `WINRDP_DEFAULT_MAX_OUTPUT` (default 50000), `WINRDP_MONITOR_MAX_PROCESSES`/`WINRDP_MONITOR_MAX_CONNECTIONS` (default 500) fit your client context; `WINRDP_PROFILE=dynamic` considered for lower tool-list cost.
+- [ ] **HTTP transfer channel** — if used, leave the default routed bind (do not set wildcard `WINRDP_HTTP_TRANSFER_BIND`) unless on an isolated network; know that the target needs outbound reach to the controller port, and `allow_firewall=True` adds/removes a temporary rule.
 - [ ] **Logging to stderr only**; `WINRDP_DEBUG=1` available for diagnosis; confirmed no output goes to stdout.
 - [ ] **`WINRDP_WINRM_OP_TIMEOUT` tuned** for the fleet's responsiveness under load.
 - [ ] **Long installs use the detached tools** (`install_software`, `ensure_runtime`, `run_python(ensure_python=True)`), not raw elevated execs.
 - [ ] **Targets sized ≥ 4 GB / 2 vCPU**; Defender/TiWorker post-install storm accounted for on smaller boxes.
-- [ ] **`WINRDP_HOME` on a backed-up volume**; `inventory.json` backed up on a schedule (with the key stored separately).
+- [ ] **`WINRDP_HOME` on a backed-up volume**; `inventory.json` backed up on a schedule (with the key stored separately); `baselines/` protected as sensitive host data and pruned.
 - [ ] **HTTP mode (if used) bound to `127.0.0.1`**, fronted by SSH tunnel/authenticated proxy, health-checked via `GET /health`, and run as a service with the key supplied via the environment/EnvironmentFile.

@@ -2,7 +2,7 @@
 
 How `winrdp-mcp` works internally — a map of the real modules for contributors and reviewers.
 
-`winrdp-mcp` is a [FastMCP](https://github.com/jlowin/fastmcp) server that provisions and administers Windows RDP boxes (Win10/11, Server 2016–2025) with **nothing pre-installed on the target**. It exposes 144 tools across fifteen modules (plus 5 prompts and 2 resources) and reaches boxes over WinRM, SSH, SMB, or DCOM/WMI. This document traces a request from Claude down to the box and back, then describes each internal subsystem in the order the code layers on top of itself: transports → PowerShell marshaling → provisioning → elevation → execution context → vault → tooling → server registration.
+`winrdp-mcp` is a [FastMCP](https://github.com/jlowin/fastmcp) server that provisions and administers Windows RDP boxes (Win10/11, Server 2016–2025) with **nothing pre-installed on the target**. It exposes **169 tools** (168 across seventeen modules plus the `batch` meta-tool, with `full`/`admin`/`rdp`/`core`/`dynamic` profiles), **6 prompts**, and **2 resources**, and reaches boxes over WinRM, SSH, SMB, or DCOM/WMI. This document traces a request from Claude down to the box and back, then describes each internal subsystem in the order the code layers on top of itself: transports → PowerShell marshaling → provisioning → elevation → execution context → vault → tooling → transfer/monitoring/baselines/token auditing → server registration.
 
 Every path, port, env var, and function name below is taken from the source; file references point at the module that owns the behavior.
 
@@ -17,7 +17,8 @@ Every path, port, env var, and function name below is taken from the source; fil
 7. [Vault](#7-vault-vaultpy)
 8. [Tooling staging](#8-tooling-staging-toolingpy)
 9. [Server assembly, annotations, allowlist](#9-server-assembly-annotations-and-allowlist-serverpy)
-10. [Module map](#10-module-map)
+10. [Transfer, monitoring, baselines, token auditing](#10-transfer-monitoring-baselines-token-auditing)
+11. [Module map](#11-module-map)
 
 ---
 
@@ -52,13 +53,15 @@ winrdp-mcp agent
 graph TD
     Claude["Claude / Claude Code (MCP client)"]
     subgraph server["FastMCP server — server.py"]
-        Tools["144 @mcp.tool functions<br/>tools/*.py"]
+        Tools["169 MCP tools<br/>tools/*.py + batch meta-tool"]
         Ctx["Context — context.py<br/>host resolution, transport cache,<br/>exec_ps / exec_json / run_long"]
     end
     subgraph exec["execution helpers"]
-        PS["ps.py<br/>wrap_json / parse_json / ps_string"]
+        PS["ps.py<br/>wrap_json / parse_json / ps_string<br/>decode_console / cap_output"]
         Elev["elevation.py<br/>run_elevated / run_in_user_session"]
         Prov["provision.py<br/>open_transport / provision ladder"]
+        Xfer["transfer.py<br/>one-shot HTTP pull server,<br/>encode/decode payloads"]
+        Audit["token_audit.py<br/>definition audit, metrics,<br/>summarize calls"]
     end
     subgraph transports["transports.py"]
         WinRM["WinRMTransport"]
@@ -139,12 +142,12 @@ is_elevated()             -> bool         # does this session already hold a ful
 
 ### The default upload/download (WinRM & base transport)
 
-`Transport.upload` is the everywhere-works fallback used by WinRM:
+`Transport.upload` / `WinRMTransport.upload_chunked` is the everywhere-works fallback used by WinRM (the `files` tool layer chooses faster SMB/SFTP/local/HTTP channels first — §10):
 
-1. Ensure the parent dir exists and delete any existing target file.
-2. Zero-byte files are written directly with `[IO.File]::WriteAllBytes(path, [byte[]]@())` (skips the loop).
-3. Otherwise base64-encode the bytes and append them to a `<path>.b64` temp file in **`_CHUNK = 6000`-char slices** via `Add-Content -NoNewline` — kept well under SOAP/line limits.
-4. Decode on the box (`[Convert]::FromBase64String`), write the real file, remove the temp.
+1. Ensure the parent dir exists and delete any existing target file. Zero-byte files are written directly with `[IO.File]::WriteAllBytes(path, [byte[]]@())`.
+2. Gzip the payload and record resumable state (`<path>.gz.state` / `<path>.gz.b64`), so a dropped WinRM link resumes instead of restarting.
+3. **Preferred path — WinRS env-var chunks** (`_upload_chunked_env`): chunk the base64 text into WinRS environment variables (`WINRDP_UPLOAD_ENV_CHUNK`, default 12 000 chars, clamped 1 024..28 000), append each chunk as **base64 text** with `WriteAllText`/`AppendAllText` to `.gz.b64` via `powershell -EncodedCommand` + `$ErrorActionPreference='Stop'` (fail-fast), then finalize by base64-decoding + gunzipping into the target. This cuts round-trips substantially versus per-chunk SOAP calls.
+4. **Fallback** — base64 chunks in `_CHUNK = 6000`-char slices via `Add-Content -NoNewline` to `.b64` (kept under SOAP/line limits), decode + gunzip on the box, remove temp files.
 
 `Transport.download` is the mirror image: `[Convert]::ToBase64String([IO.File]::ReadAllBytes(path))` on the box, `base64.b64decode` locally.
 
@@ -190,7 +193,9 @@ Finds `BEGIN`/`END`, slices the blob between them, and `json.loads` it. Missing 
 - **`as_list(value)`** — normalizes PowerShell's single-element-array-collapses-to-scalar behavior back to a Python list (`None` → `[]`, scalar → `[scalar]`).
 - **`encode_command(script)`** — UTF-16LE + base64 for `-EncodedCommand`; used by SSH and Local `run_ps` and by `bootstrap_oneliner`.
 - **`wrap_plain(body)`** — prologue only, no JSON (used by `exec_ps(..., wrap=True)`).
-- **`ensure_remote_dirs()`** — snippet that creates `REMOTE_ROOT`, `REMOTE_TOOLS`, `REMOTE_TMP` if absent.
+- **`ensure_remote_dirs()`** — snippet that creates `REMOTE_ROOT`, `REMOTE_TOOLS`, `REMOTE_TMP` (and the hardened `REMOTE_SECURE`) if absent.
+- **`decode_console(raw)`** — normalizes remote console bytes/text across UTF-8, UTF-16 BOM, explicit host `console_encoding`, `WINRDP_CONSOLE_ENCODING`, locale/OEM, and `WINRDP_CONSOLE_ENCODING_FALLBACKS`.
+- **`cap_output(text, limit)`** — server-side stdout/stderr clipping for script/cmd runners. Returns `(text, truncated, byte_length)`; the truncation notice tells the model how to request more (`max_output=-1` or `WINRDP_DEFAULT_MAX_OUTPUT=0`). `config.resolve_max_output(max_output)` maps `0`/`None` → server default (50 000 chars), a positive value → explicit cap, and a negative value → unlimited.
 
 ---
 
@@ -313,6 +318,10 @@ For anything that must touch the visible desktop/GUI (e.g. `screenshot`, clipboa
 - **`exec_json(body, host=, elevated=, depth=6, timeout=)`** — wraps the body with `wrap_json`, runs it (via `run_elevated` when elevation is needed and the session is filtered, else via `exec_ps`), and returns `parse_json(stdout)`.
 - **`run_long(...)`** — the detached long-op path described in §5.
 
+### Output limits
+
+Script runners (`run_powershell`, `run_python`, `run_python_file`, `run_script`, `run_cmd`, `run_sh`, and waited file execution) resolve `max_output` through `config.resolve_max_output` and clip with `ps.cap_output` **on the controller side** (after decoding console output), returning `truncated`, `stdout_bytes`, and `stderr_bytes`. The default cap is 50 000 chars (`WINRDP_DEFAULT_MAX_OUTPUT=0` disables it); a per-call `max_output=-1` requests the full output. `plain_text=True` / `WINRDP_PLAIN_TEXT=1` returns stdout as a plain string instead of a JSON wrapper object.
+
 ---
 
 ## 7. Vault (`vault.py`)
@@ -356,16 +365,22 @@ Each stage records a best-effort line in `REMOTE_TOOLS\_manifest.jsonl` (`{name,
 2. Construct the `Context` (seeding a `local` host in agent mode / `--local`).
 3. Create `FastMCP("winrdp-mcp", instructions=INSTRUCTIONS)` — `INSTRUCTIONS` is the model-facing quickstart (add_host → provision_host → administer).
 4. `_install_tool_wrapper(mcp)` — see below.
-5. Register a `GET /health` route returning `{status, version, hosts}`.
-6. `register_all(mcp, ctx)` — iterates `tools/__init__.py::MODULES` and calls each module's `register(mcp, ctx)`.
+5. `_install_audit_middleware(mcp)` — per-call JSONL audit log (`<data dir>/audit.log`) unless `WINRDP_AUDIT_LOG=0`; records timestamp, tool, host, ok, duration, and redacted error, never arguments.
+6. `_install_metrics_middleware(mcp)` — only when `WINRDP_TOOL_METRICS=1`; records result/argument token estimates, sizes, durations, and an args hash (no raw args/results) to `tool_metrics.jsonl`.
+7. Optional destructive-tool elicitation confirmation when `WINRDP_CONFIRM_DESTRUCTIVE=1`.
+8. Register a `GET /health` route returning `{status, version, hosts}`.
+9. Tool registration: `WINRDP_PROFILE=dynamic` registers `toolsets.register(mcp, ctx)` (core toolsets + `list_toolsets`/`enable_toolset`/`disable_toolset` growth meta-tools); every other profile calls `register_all(mcp, ctx, profile=...)` to iterate `tools/__init__.py::MODULES`. `_register_batch_tool(mcp, tool_registry)` then adds the `batch` meta-tool.
+10. `prompts.register(mcp, ctx)` and `resources.register(mcp, ctx)`.
 
 ### Safety annotations + allowlist wrapper
 
-`_install_tool_wrapper` monkeypatches `mcp.tool` so **every** registered tool gets MCP `ToolAnnotations` and honors two env allowlists:
+`_install_tool_wrapper` monkeypatches `mcp.tool` so **every** registered tool gets MCP `ToolAnnotations` and honors two env allowlists. Across the `full` profile: **56 read-only, 29 destructive, 84 mutating** (including `batch`).
 
-- Tools in the **`READONLY`** set → `readOnlyHint=True, destructiveHint=False` (e.g. `system_info`, `list_hosts`, `rdp_status`, `screenshot`, `file_read`). Safe to auto-run.
-- Tools in the **`DESTRUCTIVE`** set → `destructiveHint=True` (e.g. `reboot`, `file_delete`, `kill_process`, `user_delete`, `rdp_disable`, `uninstall_software`, `clear_event_log`). Clients should gate these behind confirmation.
+- Tools in the **`READONLY`** set → `readOnlyHint=True, destructiveHint=False` (e.g. `system_info`, `list_hosts`, `rdp_status`, `screenshot`, `file_read`, `baseline_diff`, `defender_events`). Safe to auto-run.
+- Tools in the **`DESTRUCTIVE`** set → `destructiveHint=True` (e.g. `reboot`, `file_delete`, `kill_process`, `user_delete`, `rdp_disable`, `uninstall_software`, `clear_event_log`, `baseline_restore`, `defender_exclusions_set`). Clients should gate these behind confirmation.
 - Everything else → mutating-but-not-destructive (`readOnlyHint=False, destructiveHint=False`).
+- Tools whose reach stays inside the target box (`CLOSED_WORLD`) get `openWorldHint=False`; the rest get `openWorldHint=True`. `IDEMPOTENT` tools also carry `idempotentHint=True`.
+- Human-readable annotation titles are **omitted by default** to save schema tokens; set `WINRDP_TOOL_TITLES=1` to include them.
 
 The wrapper also applies:
 
@@ -376,31 +391,75 @@ A tool skipped by the allowlist is not registered with FastMCP but the underlyin
 
 ---
 
-## 10. Module map
+## 10. Transfer, monitoring, baselines, token auditing
+
+These 0.2 subsystems sit on top of the transport/context layers and are registered as ordinary tools.
+
+### `transfer.py` — encoded payloads and the one-shot HTTP pull channel
+
+- **Payload encodings** — `encode_payload` / `decode_payload` and `decode_ps_body` support `none`, `base64`, `gzip`, `xor`, `gzip+xor` (aliases normalized; XOR requires a hex key, random by default). `safe_transfer=True` / `write_encoded` upload the encoded blob, then decode on the box into a per-call temp (`<dest>.winrdp_dec_<rid>.tmp`), verify SHA-256, and atomically `Move-Item` into place; a mismatch removes the temp and leaves the destination untouched. This keeps the raw payload out of Defender's wire/temp-path view; it is obfuscation, not a security boundary.
+- **`TransferServer`** — serves one file over a single-secret path `/x/<token>` (`HEAD`/GET, `Range` with 206/416, optional gzip, quiet logging, `_FastHTTPServer` to avoid Windows reverse-DNS bind stalls). Any other path gets 404. The server is started and torn down in a `finally`.
+- **Controller bind resolution** (`files.py::_http_bind_and_advertised`) — default/auto binds the operator interface IP routed to the target (`transfer.local_ip_for`, UDP connect; loopback for local targets); an explicit `http_bind` or `WINRDP_HTTP_TRANSFER_BIND` is respected, including an explicit wildcard. The advertised URL uses `http_host` or that interface address. `allow_firewall=True` adds a temporary inbound Windows Firewall rule scoped to the target when possible and removes it on exit.
+- **Channels** — `file_upload(channel=auto)` chooses local/SMB/SFTP then chunked WinRM, and auto-tries HTTP for large files with no fast channel (`WINRDP_HTTP_AUTO_MB`). Downloads/copies (`file_download`, `download_file`, `fetch_url_to_file`, `sync_folder`) verify SHA-256/size, write atomically, and resume `.part` transfers with redirect support.
+
+### `tools/monitor.py` — behavior monitoring
+
+`run_and_monitor` / `monitor_process` poll CIM on the box only (`Win32_Process`, `Get-NetTCPConnection`, `Get-NetUDPEndpoint`), so no helper binaries land on the target. They return the process tree with command lines/lifetimes/exit codes, owned TCP/UDP endpoints, and file changes under watched roots. Process and connection lists are capped (`max_processes`/`max_connections`, defaults 500 via `WINRDP_MONITOR_MAX_PROCESSES`/`WINRDP_MONITOR_MAX_CONNECTIONS`, `0` = unlimited) with `processes_truncated`/`connections_truncated`; watched roots default to `WINRDP_MONITOR_WATCH_PATHS`.
+
+### `tools/baseline.py` — controller-side snapshots
+
+`baseline_save`/`baseline_list`/`baseline_diff`/`baseline_restore` store per-host snapshots under `<WINRDP_HOME>/baselines/<alias>/`. Components: `defender_exclusions`, `tasks`, `processes`, `files`, `services`, `users`, `firewall`, `startup` (`WINRDP_BASELINE_COMPONENTS` picks defaults; file roots via `WINRDP_BASELINE_PATHS`). Optional local file backups allow `baseline_restore` to restore modified files; restore supports `dry_run`, exact exclusion cleanup, added-file deletion, added-task unregistration, and `max_changes` bounding. Destructive restore is annotated `destructiveHint=True`.
+
+### `token_audit.py` — token/cost visibility
+
+- **Offline definition audit** (`winrdp-mcp audit-tokens`) measures tool names/descriptions/schemas/annotations per profile with `tiktoken` when installed or a deterministic approx tokenizer otherwise; `--output`/`--baseline` saves and compares reports with a percent threshold.
+- **Runtime metrics** (`WINRDP_TOOL_METRICS=1`) — the server middleware calls `record_call_metric` per call, appending tool, ok/error, duration, output chars/tokens, argument token estimate, and a short SHA-1 args hash (never raw args/results) to `tool_metrics.jsonl` (`WINRDP_TOOL_METRICS_FILE` overrides). `winrdp-mcp token-report` aggregates calls, average/p95/max output tokens, error rates, error tokens, and duplicate call counts.
+
+---
+
+## 11. Module map
 
 | Path | Responsibility |
 |------|----------------|
-| `winrdp_mcp/__main__.py` | `click` CLI: `serve`, `agent`, `bootstrap`, `add-host`, `list-hosts`, `provision` |
-| `winrdp_mcp/server.py` | FastMCP assembly, safety annotations, tool allowlist, `/health` |
+| `winrdp_mcp/__main__.py` | `click` CLI: `serve`, `agent`, `bootstrap`, `add-host`, `list-hosts`, `provision`, `audit-tokens`, `token-report` |
+| `winrdp_mcp/server.py` | FastMCP assembly, safety annotations, tool profiles/allowlists, `batch`, audit/metrics/confirm middleware, `/health` |
 | `winrdp_mcp/context.py` | Shared `Context`: host resolution, transport cache, `exec_ps`/`exec_json`/`run_long` |
-| `winrdp_mcp/transports.py` | `WinRMTransport`, `SSHTransport`, `LocalTransport`, `SMBFiles`, `wmi_exec`; self-heal, chunked upload |
-| `winrdp_mcp/ps.py` | Script wrapping, JSON sentinels, `ps_string`, `as_list`, `encode_command` |
+| `winrdp_mcp/transports.py` | `WinRMTransport`, `SSHTransport`, `LocalTransport`, `SMBFiles`, `wmi_exec`; self-heal, gzip/resume chunked upload with WinRS env chunks |
+| `winrdp_mcp/transfer.py` | Encoded payload helpers (`xor`/gzip/base64) and the one-shot token-authenticated HTTP file server |
+| `winrdp_mcp/ps.py` | Script wrapping, JSON sentinels, `ps_string`, `as_list`, `encode_command`, `decode_console`, `cap_output` |
 | `winrdp_mcp/provision.py` | The provisioning ladder + `open_transport` + enable scripts |
 | `winrdp_mcp/elevation.py` | SYSTEM scheduled-task elevation, interactive-desktop runs, UAC policy helpers |
 | `winrdp_mcp/vault.py` | Fernet-encrypted `Host` inventory, key sourcing |
 | `winrdp_mcp/tooling.py` | On-demand staging of scripts/tools into `C:\ProgramData\winrdp-mcp\tools` |
-| `winrdp_mcp/config.py` | Data-dir/path resolution, remote staging paths, default ports |
+| `winrdp_mcp/token_audit.py` | Tool-definition token measurement, baseline compare, runtime metrics middleware helpers, report rendering |
+| `winrdp_mcp/toolsets.py` | `dynamic` profile core set + on-demand `list/enable/disable_toolset` manager |
+| `winrdp_mcp/config.py` | Data-dir/path resolution, remote staging paths, default ports, env helpers, output/monitor/baseline/HTTP defaults |
 | `winrdp_mcp/log.py` | stderr-only logging + secret redaction |
-| `winrdp_mcp/tools/` | The 144 tools across `hosts`, `provisioning`, `system`, `scripting`, `files`, `admin`, `rdp`, `software`, `network`, `windows`, `gui`, `waiters`, `scheduling`, `tunnel`, `ops` — each exposes `register(mcp, ctx)`. `PROFILES` + `register_all(..., profile=)` gate which modules load. |
-| `winrdp_mcp/prompts.py` / `resources.py` | MCP prompts (guided workflows) and resources (inventory + live host summary) |
+| `winrdp_mcp/tools/` | 168 tools across `hosts`, `provisioning`, `system`, `scripting`, `files`, `admin`, `rdp`, `software`, `network`, `windows`, `gui`, `waiters`, `scheduling`, `tunnel`, `ops`, `monitor`, `baseline` — each exposes `register(mcp, ctx)`. `PROFILES` (`full`/`core`/`admin`/`rdp`) + `register_all(..., profile=)` gate modules; `dynamic` routes through `toolsets.py`; `batch` is added by `server.py` |
+| `winrdp_mcp/prompts.py` / `resources.py` | 6 MCP prompts (guided workflows) and 2 resources (inventory + live host summary) |
 
 ### Config surface (env vars)
 
 | Var | Effect |
 |-----|--------|
 | `WINRDP_VAULT_KEY` | Fernet key or passphrase encrypting stored passwords (else machine-local `vault.key`) |
-| `WINRDP_HOME` | Override the per-user data dir (inventory + vault key) |
+| `WINRDP_HOME` | Override the per-user data dir (inventory, vault key, baselines, audit/metrics logs) |
 | `WINRDP_DEBUG` | `1`/`true`/`yes` → DEBUG logging to stderr |
-| `WINRDP_WINRM_OP_TIMEOUT` | WinRM per-operation timeout in seconds (default 180; read timeout = +30) |
+| `WINRDP_PROFILE` | `full` (default, 169), `dynamic` (48 start + toolsets), `admin` (134), `rdp` (113), `core` (95) |
 | `WINRDP_ENABLED_TOOLS` | CSV allowlist — register only these tools |
 | `WINRDP_DISABLED_TOOLS` | CSV blocklist — skip these tools |
+| `WINRDP_WINRM_OP_TIMEOUT` | WinRM per-operation timeout in seconds (default 180; read timeout = +30) |
+| `WINRDP_DEFAULT_WINRM_AUTH` | Default WinRM auth for hosts with no `winrm_auth` (empty → `ntlm`) |
+| `WINRDP_DEFAULT_MAX_OUTPUT` | Default script/cmd output cap in chars (default 50000; `0` disables; `-1` per-call = unlimited) |
+| `WINRDP_PLAIN_TEXT` | `1` → script runners return stdout as a plain string by default |
+| `WINRDP_CONSOLE_ENCODING` / `WINRDP_CONSOLE_ENCODING_FALLBACKS` | Remote console decoding override and extra fallback encodings |
+| `WINRDP_UPLOAD_ENV_CHUNK` | Base64 chars per WinRS env-var upload chunk (default 12000; clamped 1024..28000) |
+| `WINRDP_HTTP_TRANSFER_BIND` / `WINRDP_HTTP_TRANSFER_PORT` | Bind address (default auto routed operator interface) and fixed port (default 0 ephemeral) for the HTTP pull server |
+| `WINRDP_HTTP_AUTO_MB` | Size threshold (MB) above which `file_upload(channel=auto)` with no fast channel tries HTTP first |
+| `WINRDP_MONITOR_WATCH_PATHS` | Default watched file roots for monitor tools (path list; default `%ProgramData%`, `%TEMP%`, `%APPDATA%`, `%USERPROFILE%\Desktop`) |
+| `WINRDP_MONITOR_MAX_PROCESSES` / `WINRDP_MONITOR_MAX_CONNECTIONS` | Caps on monitor result lists (default 500; `0` unlimited) |
+| `WINRDP_BASELINE_PATHS` / `WINRDP_BASELINE_COMPONENTS` | Default file roots and snapshot components for baseline tools |
+| `WINRDP_TOOL_METRICS` / `WINRDP_TOOL_METRICS_FILE` | `1` enables per-call metrics JSONL and overrides its path |
+| `WINRDP_TOOL_TITLES` | `1` includes human titles in tool annotations |
+| `WINRDP_CONFIRM_DESTRUCTIVE` | `1` enables MCP elicitation confirmation before destructive tools |
+| `WINRDP_AUDIT_LOG` | `0`/`false`/`off`/`no` disables the per-call audit JSONL log (`audit.log`) |

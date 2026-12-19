@@ -26,8 +26,11 @@ Terminology used below:
 8. [SSH "Error reading SSH protocol banner"](#8-ssh-error-reading-ssh-protocol-banner)
 9. [HTTPS / WinRM 5986 certificate errors](#9-https--winrm-5986-certificate-errors)
 10. [MCP server not showing up in Claude / Claude Code](#10-mcp-server-not-showing-up-in-claude--claude-code)
-11. [Collecting debug info](#collecting-debug-info)
-12. [Production sizing & hardening quick reference](#production-sizing--hardening-quick-reference)
+11. [WinRM auth fails behind a proxy/VPN (InvalidCredentials)](#11-winrm-auth-fails-behind-a-proxyvpn-invalidcredentials)
+12. [Output is truncated / monitor lists are capped](#12-output-is-truncated--monitor-lists-are-capped)
+13. [File transfer fails or is slow (HTTP pull, chunked upload, safe_transfer)](#13-file-transfer-fails-or-is-slow-http-pull-chunked-upload-safe_transfer)
+14. [Collecting debug info](#collecting-debug-info)
+15. [Production sizing & hardening quick reference](#production-sizing--hardening-quick-reference)
 
 ---
 
@@ -322,7 +325,10 @@ to 22, or a half-installed `sshd` that never started.
 
   This installs the `OpenSSH.Server` capability, sets `sshd` to Automatic + starts it, opens
   the 22 firewall rule, and sets PowerShell as the default SSH shell
-  (`winrdp_mcp/tools/provisioning.py` / `ENABLE_SSH_PS`). Verify on the box:
+  (`winrdp_mcp/tools/provisioning.py` / `ENABLE_SSH_PS`). On failure, `enable_ssh` now
+  returns structured diagnostics and concrete next steps (capability/install failure,
+  service start failure, firewall, listener/probe result) — read those fields before
+  retrying blindly. Verify on the box:
 
   ```powershell
   Get-Service sshd
@@ -426,6 +432,108 @@ interpreter the config points at, wrong args, bad `cwd`).
 
 ---
 
+---
+
+## 11. WinRM auth fails behind a proxy/VPN (`InvalidCredentials`)
+
+**Symptom.** `test_host`/`provision_host` fails WinRM authentication with `InvalidCredentials`
+even though the password works in RDP/on the box; all management ports may appear open, and
+SSH may fail with odd banner/timeout errors.
+
+**Cause.** A local intercepting proxy/VPN (e.g. a TUN-mode proxy or corporate TLS proxy) can
+accept connections to every destination and break connection-oriented **NTLM** (multi-leg
+challenge/response needs one persistent TCP connection). The credentials are fine; the
+network path is not.
+
+**Fix.**
+
+- Run `diagnose_host(host="<alias>")` (or invoke the `fix_connection` prompt). It checks for
+  an intercepting proxy/VPN, which WinRM auth schemes the box offers, the real auth error,
+  and SSH. A verdict like *proxy breaking NTLM* tells you to route the box IPs **DIRECT** in
+  the proxy/VPN or use stateless Basic auth.
+- **Preferred:** bypass the proxy/VPN for the target IP and retry; NTLM over the direct
+  path keeps the payload encrypted.
+- **If you must use Basic:** `enable_winrm(basic=True)` / `provision_host(enable_basic=True)`
+  (or `rdp_bootstrap(enable_basic=True)` when only RDP works), then register the host with
+  `add_host(..., winrm_auth="basic")` or set `WINRDP_DEFAULT_WINRM_AUTH=basic`. Basic sends
+  credentials near-cleartext over HTTP, so scope 5985 to your operator IP at the provider
+  firewall and prefer HTTPS where possible.
+- If the error is *credentials rejected* with no proxy detected, verify the password and
+  check for account lockout instead.
+
+---
+
+## 12. Output is truncated / monitor lists are capped
+
+**Symptom.** `run_powershell` / `run_python` / `run_script` / `run_cmd` results have
+`truncated: true` with a notice about `max_output`; or `run_and_monitor` / `monitor_process`
+returns `processes_truncated: true` / `connections_truncated: true` and fewer entries than
+expected.
+
+**Cause.** Server-side context protection is working:
+
+- Script/cmd runners cap output at **50 000 characters** by default
+  (`WINRDP_DEFAULT_MAX_OUTPUT`). The result reports `stdout_bytes`/`stderr_bytes` (the true
+  sizes) and `truncated`.
+- Monitor tools cap the tracked process and network-endpoint lists at **500 each**
+  (`WINRDP_MONITOR_MAX_PROCESSES` / `WINRDP_MONITOR_MAX_CONNECTIONS`).
+
+**Fix.**
+
+- For one call that genuinely needs the full output, pass `max_output=-1` (unlimited) or a
+  positive explicit cap; `max_output=0`/omitted uses the server default. Prefer narrowing the
+  command (filtering, `Select-Object -First`, writing to a file and reading slices) before
+  pulling huge output into the model.
+- Change the defaults globally with `WINRDP_DEFAULT_MAX_OUTPUT=0` (disable cap) or a larger
+  number in the server's env block. For scripts, `plain_text=True` / `WINRDP_PLAIN_TEXT=1`
+  avoids an extra JSON-string wrapper but does not change the cap.
+- For monitor tools, raise `max_processes` / `max_connections` per call or via
+  `WINRDP_MONITOR_MAX_PROCESSES` / `WINRDP_MONITOR_MAX_CONNECTIONS` (`0` = unlimited;
+  clamped to 100 000). Also consider reducing watched roots with
+  `WINRDP_MONITOR_WATCH_PATHS`/`watch_paths`.
+- If mojibake appears instead of truncation, set `console_encoding="cp866"`/`"cp1251"` on
+  the host or `WINRDP_CONSOLE_ENCODING`; `WINRDP_CONSOLE_ENCODING_FALLBACKS` adds extra
+  fallback encodings.
+
+---
+
+## 13. File transfer fails or is slow (HTTP pull, chunked upload, `safe_transfer`)
+
+**Symptom.** `file_upload` / `sync_folder` is very slow or times out; `channel="http"`
+fails to connect; `safe_transfer` / `write_encoded` decode fails; a remote file is 0 bytes.
+
+**Cause and fix.**
+
+- **Slow chunked WinRM:** SMB/SFTP/local are auto-preferred when reachable. Over WinRM,
+  uploads now use gzip + resume + WinRS env-var chunks (~7.5x fewer round-trips). If it is
+  still slow or dropping under load, raise `WINRDP_WINRM_OP_TIMEOUT` and/or use
+  `channel="http"`; `WINRDP_HTTP_AUTO_MB` auto-selects HTTP for large files when no fast
+  channel exists. Check the result's `channel`, `compressed`, `resumed`, and timing fields.
+- **HTTP pull channel:** the controller starts a one-shot token server and the **target**
+  must reach it outbound on the advertised interface/port. Default bind is the operator IP
+  routed to the target (loopback for local targets) — not `0.0.0.0`. If the target cannot
+  reach it, verify routing between target and controller, allow the ephemeral/fixed port in
+  the operator firewall (or pass `allow_firewall=True` to add/remove a temporary rule), and
+  override `http_bind` / `http_host` / `http_port` or `WINRDP_HTTP_TRANSFER_BIND` /
+  `WINRDP_HTTP_TRANSFER_PORT` when NAT or multi-homing requires it. On POSIX targets the HTTP
+  channel is unavailable (use SFTP).
+- **`safe_transfer` / `write_encoded` decode failures:** use `encoding="xor"` with a hex `key`
+  (or `gzip+xor`/`base64`/`gzip`), and ensure `remote_path + ".enc"` is writable. Decode
+  verifies SHA-256 into a temp and atomically moves only on success; on failure the temp is
+  removed and no partial destination is left. If you see an `Add-Type`/`BadImageFormatException`
+  for XOR on Windows PowerShell 5.1, you are on an older release — **0.2.0+** wraps the XOR
+  loop for PS 5.1 compatibility. Large files can hit the pre-transfer size guard; override
+  with `max_mb`, or use a fast channel / `force=True` understanding the limit.
+- **Zero-byte remote file / blank elevated wrapper:** fixed in **0.2.0** — WinRS env-var
+  chunks now append base64 text that the finalizer decodes+gunzips (previously could write
+  decoded bytes into `.gz.b64`), and upload/decode scripts fail fast with
+  `$ErrorActionPreference='Stop'`. Upgrade if you see this on an older build.
+- **`file_download` / `download_file`:** verify `sha256`/`expected_size` when supplied; atomic
+  writes and `.part` resume mean a failed transfer leaves the existing destination intact
+  and retries can continue from the partial file.
+
+---
+
 ## Collecting debug info
 
 When you file an issue or need to see what's actually happening, gather these.
@@ -447,16 +555,21 @@ setup. Secrets are scrubbed: known passwords are redacted by exact match and str
 patterns (`/pass:`, `password=…`, `ConvertTo-SecureString`) are masked to `***`
 (`winrdp_mcp/log.py`).
 
-**2. Probe a specific box** with the built-in diagnostic tool — it scans the management ports
-and verifies the live transport in one shot:
+**2. Probe a specific box** with the built-in diagnostic tools — `test_host` scans the
+management ports and verifies the live transport matrix in one shot; `diagnose_host` gives a
+verdict on auth/proxy/port problems and recommendations:
 
 ```
 test_host(host="<alias>")
+diagnose_host(host="<alias>")
 ```
 
-Returns `{alias, host, ports:{winrm_http, winrm_https, ssh, rdp, smb, dcom}, transport,
-online, computername}` (or `online:false` + `error`). This is the fastest way to see *which
-transport actually works* and *which ports are open*.
+`test_host` returns `{alias, host, ports:{winrm_http, winrm_https, ssh, rdp, smb, dcom},
+transport, online, computername}` (or `online:false` + `error`). This is the fastest way to
+see *which transport actually works* and *which ports are open*. `audit.log` (default on,
+`WINRDP_AUDIT_LOG=0` disables) records tool/host/ok/duration for every call, and
+`WINRDP_TOOL_METRICS=1` + `winrdp-mcp token-report` shows which calls return large outputs;
+both are useful when reporting a problem.
 
 **3. Re-run provisioning for the full ladder report:**
 
@@ -491,5 +604,9 @@ Windows build of the target, and the box's RAM/vCPU (thrashing is size-related �
 | **TrustedHosts / AllowUnencrypted / Basic** | Not set by provisioning (0.1.1+) — NTLM encrypts the payload without them. If you provisioned with ≤ 0.1.0, undo them: `Set-Item WSMan:\localhost\Service\Auth\Basic $false`, `…\AllowUnencrypted $false`, `Clear-Item WSMan:\localhost\Client\TrustedHosts -Force`. |
 | **Vault key** | Set `WINRDP_VAULT_KEY` to a strong passphrase; it encrypts stored passwords (Fernet). Without it a machine-local `vault.key` is used. |
 | **Per-op timeout** | `WINRDP_WINRM_OP_TIMEOUT` (seconds, default 180; read timeout = +30). Raise for slow boxes. |
-| **Tool surface** | Restrict with `WINRDP_ENABLED_TOOLS` (CSV allowlist) / `WINRDP_DISABLED_TOOLS` (CSV blocklist, e.g. `reboot,file_delete`). |
+| **Tool surface** | Restrict with `WINRDP_PROFILE=dynamic|admin|rdp|core`, `WINRDP_ENABLED_TOOLS` (CSV allowlist), or `WINRDP_DISABLED_TOOLS` (CSV blocklist, e.g. `reboot,file_delete`). |
+| **Context caps** | `WINRDP_DEFAULT_MAX_OUTPUT` (default 50000 chars; `max_output=-1` per call), `WINRDP_MONITOR_MAX_PROCESSES`/`WINRDP_MONITOR_MAX_CONNECTIONS` (default 500 each; `0` unlimited); `winrdp-mcp token-report` to profile output sizes. |
+| **Audit/metrics** | Per-call `audit.log` on by default (disable `WINRDP_AUDIT_LOG=0`); `WINRDP_TOOL_METRICS=1` opt-in sizes/hashes-only JSONL; rotate logs. |
+| **HTTP transfer** | `file_upload(channel="http")` binds the routed operator interface by default (no wildcard), serves only `/x/<token>` over plain HTTP, and tears down in a finally; target needs outbound reach to the controller port. |
+| **Baselines** | Snapshots under `<WINRDP_HOME>/baselines/<alias>/` can include command lines and backed-up files — protect with owner-only ACLs and prune; `baseline_restore` is destructive and supports `dry_run=True`. |
 | **Secrets on the box** | Elevated runs / `user_create` / `service_create` briefly place a secret on a command line or temp `.ps1`; `cmdkey` stores the RDP password on the **operator** machine. Secrets are never returned to the model and logs redact them. |

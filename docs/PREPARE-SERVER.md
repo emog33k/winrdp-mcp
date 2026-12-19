@@ -57,6 +57,13 @@ only relevant to the fully-remote SMB/WMI cold-start (see [section 4](#4-cold-st
 > **provider** firewall (security group / NSG) is a separate layer you must open yourself;
 > see [section 3](#3-provider-side-firewall--security-group).
 
+For file transfers, `file_upload` prefers SMB/SFTP/local when available and otherwise uses
+chunked WinRM or an optional **HTTP pull** channel (`channel="http"`). The HTTP channel is
+the reverse direction: the **target initiates an outbound TCP connection** to an ephemeral
+(or fixed) port on the controller, so it is usually unaffected by inbound provider rules on
+the box. Make sure the controller's own firewall allows that port (or pass
+`allow_firewall=True`). No extra target port needs to be opened for it.
+
 ---
 
 ## 2. The one-time bootstrap (turn on WinRM)
@@ -475,8 +482,14 @@ Done — the box is fully manageable. Everything from here is remote and repeata
   The defaults (`winrm_cert_validation="ignore"`, `ssh_host_key_policy="auto"`) are
   permissive so first contact just works, which allows an on-path attacker to MITM on an
   untrusted network — tighten them once the cert/known_hosts are in place.
-- **Scope `TrustedHosts`** to specific hosts instead of `*` after bootstrap.
+- **Legacy `TrustedHosts` cleanup:** the enable script no longer sets `TrustedHosts='*'`
+  (0.1.1+). If the box was provisioned with an older build (≤ 0.1.0), scope it to specific
+  hosts or clear it, and disable leftover `Basic`/`AllowUnencrypted` settings.
 - **Restrict every management/RDP port to your operator IP** in the provider firewall.
+- **Audit and baseline data live on the controller** under `WINRDP_HOME`: `audit.log` records
+  per-call metadata by default (`WINRDP_AUDIT_LOG=0` disables), and `baselines/<alias>/` can
+  contain command lines and backed-up files. Protect that directory with owner-only ACLs and
+  rotate/prune it as needed.
 - **Set `WINRDP_VAULT_KEY`** to a strong passphrase so stored credentials are encrypted at
   rest (otherwise a machine-local `vault.key` is used).
 - Secrets on the box are transient: elevated runs, `user_create`, and `service_create`

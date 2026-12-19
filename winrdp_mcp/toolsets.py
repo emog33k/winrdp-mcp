@@ -1,11 +1,12 @@
 """Dynamic tool discovery — keep the model's tool list small, grow it on demand.
 
-A full winrdp-mcp exposes ~144 tools. Loading every schema up front costs tens of
+A full winrdp-mcp exposes 169 tools. Loading every schema up front costs tens of
 thousands of tokens and measurably degrades the model's tool choice (the 2026 MCP guidance
 on context bloat). The ``dynamic`` profile instead starts with a focused *core* set plus
 three meta-tools — ``list_toolsets`` / ``enable_toolset`` / ``disable_toolset`` — so the
-model pulls in a group (rdp, gui, network, …) only when a task needs it. FastMCP emits a
-``tools/list_changed`` notification on each change, so the client re-fetches automatically.
+model pulls in a group (rdp, gui, network, monitor, baseline, …) only when a task needs it.
+FastMCP emits a ``tools/list_changed`` notification on each change, so the client re-fetches
+automatically.
 """
 
 from __future__ import annotations
@@ -16,8 +17,9 @@ from . import tools as _tools
 _log = log.get("toolsets")
 
 # Always-on base: register/provision a box, run anything on it, and wait on results.
-# Kept deliberately small (~44 tools + discovery/batch) so the start-up tool list stays
-# light; the heavier groups (files, admin, …) are opt-in below.
+# Kept deliberately small (48 start tools including discovery + batch) so the start-up
+# tool list stays light; the heavier groups (files, admin, monitor, baseline, …) are
+# opt-in below.
 CORE = ["hosts", "provisioning", "system", "scripting", "ops", "waiters"]
 
 # Optional groups the model can switch on by name. Values are tool-module short names.
