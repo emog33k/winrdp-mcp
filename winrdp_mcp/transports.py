@@ -117,6 +117,14 @@ class Transport:
     _console_encoding: str = ""
     _elevated: Optional[bool] = None  # cached: does this session already hold a full token?
 
+    def _fallback_encoding(self) -> str:
+        """Codec used only if output is not valid UTF-8 and no explicit override is set."""
+        return ""
+
+    def _decode_output(self, data: bytes) -> str:
+        return ps.decode_console(data, self._console_encoding,
+                                 fallback_encoding=self._fallback_encoding)
+
     def is_elevated(self) -> bool:
         """True if the current session already runs with a full (elevated) admin token.
 
@@ -316,6 +324,7 @@ class WinRMTransport(Transport):
     ) -> None:
         self.host = host
         self._console_encoding = console_encoding
+        self._remote_encoding: Optional[str] = None  # lazily detected OEM codec ("" = none)
         self._use_ssl = use_ssl
         self.port = port or (5986 if use_ssl else 5985)
         proto = "https" if use_ssl else "http"
@@ -403,6 +412,31 @@ class WinRMTransport(Transport):
             self._connect()
             return fn()  # a second failure propagates
 
+    def _fallback_encoding(self) -> str:
+        """Detect the remote Windows OEM code page once, lazily, only if non-UTF-8 output
+        actually needs decoding — avoids an extra WSMan round-trip on every normal call."""
+        if self._remote_encoding is not None:
+            return self._remote_encoding
+        enc = ""
+        try:
+            with self._oplock:
+                self._apply_timeout(15)
+                r = self._run(
+                    lambda: self._session.run_ps(
+                        "[Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage"),
+                    idempotent=True,
+                )
+            for tok in r.std_out.decode("ascii", "ignore").split():
+                if tok.isdigit():
+                    enc = ps.encoding_for_codepage(int(tok))
+                    if enc == "utf-8":
+                        enc = ""
+                    break
+        except Exception:  # noqa: BLE001
+            enc = ""
+        self._remote_encoding = enc
+        return enc
+
     def _apply_timeout(self, timeout: int) -> None:
         """Best-effort: bound this call by the caller's timeout instead of only the
         construction-time default, so a wedged connection can't block for the full
@@ -433,8 +467,8 @@ class WinRMTransport(Transport):
             self._apply_timeout(timeout)
             r = self._run(lambda: self._session.run_ps(script), idempotent=idempotent)
         return ExecResult(
-            stdout=ps.decode_console(r.std_out, self._console_encoding),
-            stderr=ps.decode_console(r.std_err, self._console_encoding),
+            stdout=self._decode_output(r.std_out),
+            stderr=self._decode_output(r.std_err),
             rc=r.status_code,
         )
 
@@ -446,8 +480,8 @@ class WinRMTransport(Transport):
             self._apply_timeout(timeout)
             r = self._run(lambda: self._session.run_ps(script), idempotent=idempotent)
         return ExecResult(
-            stdout=ps.decode_console(r.std_out, self._console_encoding),
-            stderr=ps.decode_console(r.std_err, self._console_encoding),
+            stdout=self._decode_output(r.std_out),
+            stderr=self._decode_output(r.std_err),
             rc=r.status_code,
         )
 
@@ -466,8 +500,8 @@ class WinRMTransport(Transport):
                     "powershell", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", remote]),
                     idempotent=False)
                 return ExecResult(
-                    stdout=ps.decode_console(r.std_out, self._console_encoding),
-                    stderr=ps.decode_console(r.std_err, self._console_encoding),
+                    stdout=self._decode_output(r.std_out),
+                    stderr=self._decode_output(r.std_err),
                     rc=r.status_code,
                 )
             finally:
@@ -485,8 +519,8 @@ class WinRMTransport(Transport):
             self._apply_timeout(timeout)
             r = self._run(lambda: self._session.run_cmd("cmd.exe", ["/c", command]), idempotent=idempotent)
         return ExecResult(
-            stdout=ps.decode_console(r.std_out, self._console_encoding),
-            stderr=ps.decode_console(r.std_err, self._console_encoding),
+            stdout=self._decode_output(r.std_out),
+            stderr=self._decode_output(r.std_err),
             rc=r.status_code,
         )
 
@@ -642,8 +676,7 @@ class WinRMTransport(Transport):
         with self._oplock:
             self._apply_timeout(timeout)
             out, err, rc = self._run(go, idempotent=False)
-        return ExecResult(ps.decode_console(out, self._console_encoding),
-                          ps.decode_console(err, self._console_encoding), rc)
+        return ExecResult(self._decode_output(out), self._decode_output(err), rc)
 
     def _upload_chunked_env(self, data: bytes, remote_path: str, timeout: int = 300,
                             progress=None) -> None:
@@ -939,8 +972,8 @@ class SSHTransport(Transport):
     def _exec(self, command: str, timeout: int) -> ExecResult:
         with self._oplock:
             stdin, stdout, stderr = self._client.exec_command(command, timeout=timeout)
-            out = ps.decode_console(stdout.read(), self._console_encoding)
-            err = ps.decode_console(stderr.read(), self._console_encoding)
+            out = self._decode_output(stdout.read())
+            err = self._decode_output(stderr.read())
             rc = stdout.channel.recv_exit_status()
         return ExecResult(out, err, rc)
 
@@ -1026,6 +1059,9 @@ class LocalTransport(Transport):
         self.host = host
         self._console_encoding = console_encoding
 
+    def _fallback_encoding(self) -> str:
+        return ps.local_oem_encoding()
+
     def _powershell_exe(self) -> str:
         return "powershell.exe" if os.name == "nt" else "pwsh"
 
@@ -1040,8 +1076,8 @@ class LocalTransport(Transport):
             timeout=timeout,
         )
         return ExecResult(
-            ps.decode_console(proc.stdout, self._console_encoding),
-            ps.decode_console(proc.stderr, self._console_encoding),
+            self._decode_output(proc.stdout),
+            self._decode_output(proc.stderr),
             proc.returncode,
         )
 
@@ -1059,8 +1095,8 @@ class LocalTransport(Transport):
                 capture_output=True, timeout=timeout,
             )
             return ExecResult(
-                ps.decode_console(proc.stdout, self._console_encoding),
-                ps.decode_console(proc.stderr, self._console_encoding),
+                self._decode_output(proc.stdout),
+                self._decode_output(proc.stderr),
                 proc.returncode,
             )
         finally:
@@ -1075,8 +1111,8 @@ class LocalTransport(Transport):
         else:
             proc = subprocess.run(shlex.split(command), capture_output=True, timeout=timeout)
         return ExecResult(
-            ps.decode_console(proc.stdout, self._console_encoding),
-            ps.decode_console(proc.stderr, self._console_encoding),
+            self._decode_output(proc.stdout),
+            self._decode_output(proc.stderr),
             proc.returncode,
         )
 
