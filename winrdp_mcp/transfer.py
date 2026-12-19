@@ -113,12 +113,14 @@ def decode_payload(encoded: bytes, encoding: str, key: str = "") -> bytes:
 
 
 # C# XOR helper compiled once per PowerShell process (fast even for multi-MB samples).
+# Keep the modulo out of the loop: on some Windows PowerShell 5.1 hosts Add-Type/csc throws
+# a BadImageFormatException for ``i % n`` inside this method, so wrap a running index.
 _XOR_CS = (
     "public class WinRDPXor{"
     "public static byte[] Apply(byte[] d, byte[] k){"
     "if(k==null||k.Length==0)return d;"
-    "byte[] o=new byte[d.Length];int n=k.Length;"
-    "for(int i=0;i<d.Length;i++)o[i]=(byte)(d[i]^k[i%n]);"
+    "byte[] o=new byte[d.Length];int n=k.Length;int j=0;"
+    "for(int i=0;i<d.Length;i++){o[i]=(byte)(d[i]^k[j]);if(++j>=n)j=0;}"
     "return o;}}"
 )
 

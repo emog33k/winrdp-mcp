@@ -169,6 +169,7 @@ class Transport:
         ``progress`` (optional ``callable(done_bytes, total_bytes)``) is called as chunks are
         written, so a caller can surface upload percentage on the slow chunked path."""
         self.run_ps(
+            "$ErrorActionPreference='Stop';"
             f"$p={ps.ps_string(remote_path)};"
             "$d=Split-Path $p -Parent;"
             "if($d -and -not(Test-Path $d)){New-Item -ItemType Directory -Path $d -Force|Out-Null};"
@@ -178,6 +179,7 @@ class Transport:
 
         if not data:  # zero-byte file: create it directly, skip the chunk loop
             self.run_ps(
+                "$ErrorActionPreference='Stop';"
                 f"[IO.File]::WriteAllBytes({ps.ps_string(remote_path)},([byte[]]@()))",
                 timeout=timeout,
             ).raise_for_status("write empty file")
@@ -199,6 +201,7 @@ class Transport:
         # AppendAllText is atomic per chunk, so that length is a chunk boundary — a partial
         # tail is truncated defensively. A different payload resets the temp.
         prep = (
+            "$ErrorActionPreference='Stop';"
             f"$p={ps.ps_string(remote_path)};$t={ps.ps_string(tmp)};$s={ps.ps_string(state)};"
             "$d=Split-Path $p -Parent;"
             "if($d -and -not(Test-Path $d)){New-Item -ItemType Directory -Path $d -Force|Out-Null};"
@@ -221,6 +224,7 @@ class Transport:
             off = 0
         if off:
             self._run_ps_inline(
+                "$ErrorActionPreference='Stop';"
                 f"$f=[IO.File]::Open({ps.ps_string(tmp)},'Open','Write');"
                 f"$f.SetLength({off});$f.Close()",
                 timeout=timeout, idempotent=False,
@@ -234,6 +238,7 @@ class Transport:
             # — that would upload via this same loop and recurse. idempotent=False: a blind
             # reconnect-retry would append the chunk twice and corrupt the file.
             self._run_ps_inline(
+                "$ErrorActionPreference='Stop';"
                 f"[IO.File]::AppendAllText({ps.ps_string(tmp)},{ps.ps_string(chunk)},[Text.Encoding]::ASCII)",
                 timeout=timeout, idempotent=False,
             ).raise_for_status("write chunk")
@@ -246,6 +251,7 @@ class Transport:
                     pass
         # decode base64 → gunzip → write the file, all on the box.
         self.run_ps(
+            "$ErrorActionPreference='Stop';"
             f"$c=[Convert]::FromBase64String((Get-Content -LiteralPath {ps.ps_string(tmp)} -Raw));"
             "$mi=New-Object System.IO.MemoryStream(,$c);"
             "$gz=New-Object System.IO.Compression.GZipStream($mi,[System.IO.Compression.CompressionMode]::Decompress);"
@@ -601,7 +607,7 @@ class WinRMTransport(Transport):
 
     def _run_ps_with_env(self, script: str, env: dict, timeout: int = 120) -> ExecResult:
         """Run a short PowerShell script with ``env`` set on the WinRS shell (not its argv)."""
-        enc = ps.encode_command(script)
+        enc = ps.encode_command("$ErrorActionPreference='Stop';" + script)
         cmd = f"powershell -NoProfile -NonInteractive -EncodedCommand {enc}"
 
         def go():
@@ -646,6 +652,7 @@ class WinRMTransport(Transport):
         total = len(data)
         n_b64 = len(b64)
         prep = (
+            "$ErrorActionPreference='Stop';"
             f"$p={ps.ps_string(remote_path)};$t={ps.ps_string(tmp)};$s={ps.ps_string(state)};"
             "$d=Split-Path $p -Parent;"
             "if($d -and -not(Test-Path $d)){New-Item -ItemType Directory -Path $d -Force|Out-Null};"
@@ -668,22 +675,25 @@ class WinRMTransport(Transport):
             off = 0
         if off:
             self.run_ps(
+                "$ErrorActionPreference='Stop';"
                 f"$f=[IO.File]::Open({ps.ps_string(tmp)},'Open','Write');"
                 f"$f.SetLength({off});$f.Close()",
                 timeout=timeout, idempotent=False,
             ).raise_for_status("truncate partial chunk")
         for i in range(off, n_b64, chunk_size):
             chunk = b64[i:i + chunk_size]
+            # Write the base64 TEXT into the shared .gz.b64 temp (same layout as the base
+            # loop, which finalize decodes + gunzips). Writing decoded bytes here corrupted
+            # the base64 step and yielded a 0-byte remote file.
             if i == 0:
                 script = (
-                    "$b=[Convert]::FromBase64String($env:WINRDP_UPLOAD_B64);"
-                    "[IO.File]::WriteAllBytes($env:WINRDP_UPLOAD_PATH,$b)"
+                    "[IO.File]::WriteAllText($env:WINRDP_UPLOAD_PATH,"
+                    "$env:WINRDP_UPLOAD_B64,[Text.Encoding]::ASCII)"
                 )
             else:
                 script = (
-                    "$b=[Convert]::FromBase64String($env:WINRDP_UPLOAD_B64);"
-                    "$f=[IO.File]::Open($env:WINRDP_UPLOAD_PATH,'Append','Write');"
-                    "try{$f.Write($b,0,$b.Length)}finally{$f.Close()}"
+                    "[IO.File]::AppendAllText($env:WINRDP_UPLOAD_PATH,"
+                    "$env:WINRDP_UPLOAD_B64,[Text.Encoding]::ASCII)"
                 )
             rr = self._run_ps_with_env(
                 script,
@@ -698,6 +708,7 @@ class WinRMTransport(Transport):
                 except Exception:  # noqa: BLE001 — progress must never break the upload
                     pass
         self.run_ps(
+            "$ErrorActionPreference='Stop';"
             f"$c=[Convert]::FromBase64String((Get-Content -LiteralPath {ps.ps_string(tmp)} -Raw));"
             "$mi=New-Object System.IO.MemoryStream(,$c);"
             "$gz=New-Object System.IO.Compression.GZipStream($mi,[System.IO.Compression.CompressionMode]::Decompress);"

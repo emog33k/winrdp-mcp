@@ -4,6 +4,7 @@ Defender helpers, baselines, plain_text/output stats, launch_as_user, batch, dia
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import http.server
 import json
@@ -510,3 +511,34 @@ def test_monitor_limits_body_and_validation(local_tools, monkeypatch):
         "cmd.exe", max_processes=-1, host="_nf_local")["error"]
     assert "max_connections" in fns["monitor_process"](
         pid=1, max_connections=100001, host="_nf_local")["error"]
+
+
+def test_env_chunked_upload_writes_base64_text_not_raw_bytes():
+    """Regression: WinRS env chunks must write base64 TEXT into .gz.b64 (finalize decodes
+    + gunzips it). Writing decoded gzip bytes there yielded a 0-byte remote file."""
+    from winrdp_mcp.transports import WinRMTransport
+
+    t = object.__new__(WinRMTransport)
+    ps_calls: list[str] = []
+    env_calls: list[tuple[str, dict]] = []
+
+    def fake_run_ps(script, timeout=120, idempotent=False):
+        ps_calls.append(script)
+        return ExecResult("0\n", "", 0)
+
+    def fake_env(script, env, timeout=120):
+        env_calls.append((script, env))
+        return ExecResult("", "", 0)
+
+    t.run_ps = fake_run_ps          # type: ignore[method-assign]
+    t._run_ps_with_env = fake_env   # type: ignore[method-assign]
+    data = os.urandom(9000)         # gzip+b64 > 12000 -> at least two chunks
+    t._upload_chunked_env(data, r"C:\tmp\x.bin", timeout=30)
+    assert len(env_calls) >= 2
+    assert "WriteAllText" in env_calls[0][0]
+    assert all("AppendAllText" in s for s, _ in env_calls[1:])
+    assert not any("WriteAllBytes" in s or "FromBase64String" in s for s, _ in env_calls)
+    joined = "".join(e["WINRDP_UPLOAD_B64"] for _, e in env_calls)
+    assert base64.b64decode(joined) == gzip.compress(data)
+    assert any("FromBase64String((Get-Content" in s for s in ps_calls)
+    assert all(s.startswith("$ErrorActionPreference='Stop';") for s in ps_calls)
