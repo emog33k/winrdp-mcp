@@ -3,6 +3,32 @@
 All notable changes to winrdp-mcp are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); this project uses semantic versioning.
 
+## [0.2.1] — 2026-12-20
+
+Security patch after 0.2.0.
+
+### Fixed
+- **`batch` authorization**: destructive tools (`DESTRUCTIVE` set) are now rejected inside
+  `batch` with a per-call error; they must be called directly so client `destructiveHint`
+  gating and server-side `WINRDP_CONFIRM_DESTRUCTIVE` elicitation always apply. `batch`
+  still rejects itself as a nested call.
+- **Secret upload fails closed**: the base `Transport.upload_sensitive` now raises
+  `TransportError` instead of delegating to the command-line base64 chunk upload. SSH and
+  Local explicitly implement the safe path; WinRM continues to stage secrets via WinRS
+  environment-variable blocks with a static `-EncodedCommand`. Prevents a future transport
+  from leaking secrets in remote process command lines.
+- Regression tests cover batch destructive-tool rejection (with and without
+  `WINRDP_CONFIRM_DESTRUCTIVE`) and the fail-closed base sensitive upload.
+
+### Documentation
+- Refreshed the 0.2.0 guides: architecture (new transfer/monitor/baseline/token-audit
+  subsystems, output caps, middleware), production (profiles, audit/metrics, HTTP pull
+  server, baselines), security (HTTP transfer bind, `safe_transfer` caveats, annotations),
+  troubleshooting (proxy/NTLM, output limits, transfer channels), tool reference
+  (`fix_connection`, `openWorldHint` semantics), and README configuration.
+- `batch` docs now state that destructive inner calls are rejected rather than merely
+  warning that they bypass confirmation.
+
 ## [0.2.0] — 2026-12-20
 
 Large feature and hardening release after 0.1.11: fast/HTTP/safe file transfer, process and
