@@ -16,8 +16,8 @@ from . import tools as _tools
 _log = log.get("toolsets")
 
 # Always-on base: register/provision a box, run anything on it, and wait on results.
-# Kept deliberately small (~41 tools) so the start-up tool list stays light; the heavier
-# groups (files, admin, …) are opt-in below.
+# Kept deliberately small (~44 tools + discovery/batch) so the start-up tool list stays
+# light; the heavier groups (files, admin, …) are opt-in below.
 CORE = ["hosts", "provisioning", "system", "scripting", "ops", "waiters"]
 
 # Optional groups the model can switch on by name. Values are tool-module short names.
@@ -121,7 +121,7 @@ def register(mcp, ctx) -> ToolsetManager:
 
         winrdp-mcp starts lean. Call enable_toolset(name) to pull in a group (its tools then
         appear in your tool list), and disable_toolset(name) to drop it when done. The core
-        tools (hosts, provisioning, system, scripting, files, admin) are always available."""
+        tools (hosts, provisioning, system, scripting, ops, waiters) are always available."""
         return manager.catalog()
 
     @mcp.tool

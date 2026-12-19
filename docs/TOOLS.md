@@ -210,7 +210,7 @@ Run a PowerShell script on a box — the universal escape hatch. Runs **remotely
 
 `kill_on_timeout=True` kills the remote process and its children when `timeout` expires. By default a timeout only abandons the request — the script **keeps running** on the box, holding its locks. Not available with `as_user=True` (use `task_stop` there).
 
-The script runs with `$ErrorActionPreference='Stop'`, so a non-terminating error fails with rc=1. `session_id` picks an interactive session with `as_user=True`. `max_output` caps stdout/stderr server-side (0 = no cap) and sets `truncated`/`stdout_bytes`/`stderr_bytes`; `plain_text=True` (or `WINRDP_PLAIN_TEXT=1`) returns stdout as a plain string instead of a wrapper object. Output encoding is auto-normalized (UTF-8, UTF-16 BOM, locale/OEM, or host `console_encoding` / `WINRDP_CONSOLE_ENCODING`).
+The script runs with `$ErrorActionPreference='Stop'`, so a non-terminating error fails with rc=1. `session_id` picks an interactive session with `as_user=True`. `max_output` caps stdout/stderr server-side and sets `truncated`/`stdout_bytes`/`stderr_bytes`: `0` uses the server default (`WINRDP_DEFAULT_MAX_OUTPUT`, 50 000 chars), a positive number is an explicit cap, and `-1` means unlimited (set `WINRDP_DEFAULT_MAX_OUTPUT=0` to disable the default globally). `plain_text=True` (or `WINRDP_PLAIN_TEXT=1`) returns stdout as a plain string instead of a wrapper object. Output encoding is auto-normalized (UTF-8, UTF-16 BOM, locale/OEM, or host `console_encoding` / `WINRDP_CONSOLE_ENCODING`).
 ```python
 run_powershell(script: str, host: Optional[str] = None, elevated: bool = False,
                as_user: bool = False, detach: bool = False, loopback: bool = False,
@@ -220,7 +220,7 @@ run_powershell(script: str, host: Optional[str] = None, elevated: bool = False,
 ```
 
 #### `run_cmd` — mutating
-Run a `cmd.exe` command line on a box. Returns `{stdout, stderr, rc, truncated, stdout_bytes, stderr_bytes}`; `max_output` caps each stream server-side (0 = no cap).
+Run a `cmd.exe` command line on a box. Returns `{stdout, stderr, rc, truncated, stdout_bytes, stderr_bytes}`; `max_output` caps each stream server-side (`0` = server default, `-1` = unlimited).
 ```python
 run_cmd(command: str, host: Optional[str] = None, timeout: int = 120, max_output: int = 0)
 ```
@@ -272,7 +272,7 @@ One-shot script execution: the runtime is located, installed on demand if missin
 #### `run_python` — mutating
 Run inline Python code **on a remote box** — never on the operator machine. `host` names a registered box; omitting it targets the *active* host (`use_host`), so `host=None` still means remote. To execute on the operator machine, register it once with `add_host("local", "localhost", transport="local")` and pass `host="local"`. The result carries `host` (the box it ran on) and `python` (the interpreter path that ran it), so you can always tell where it executed.
 
-`pip` installs packages first (on the box); `ensure_python=True` auto-installs Python (winget) if missing; `elevated`/`as_user` for full-token / interactive-desktop execution; `kill_on_timeout=True` kills the remote python process when `timeout` expires instead of leaving it running. `detach=True` launches the job fire-and-forget in a Scheduled Task (as SYSTEM; not compatible with `as_user`), returns `task`, `job_id`, and `stdout_log`/`stderr_log`, and survives the MCP client disconnecting — check with `task_status(task)`, cancel with `task_stop(task)`, read logs with `tail_file`. On POSIX it starts under `nohup` and returns `pid`, `job_id`, and logs. `max_output` caps each stream server-side and `plain_text=True` (or `WINRDP_PLAIN_TEXT=1`) returns stdout as a plain string; `truncated`/`stdout_bytes`/`stderr_bytes` report cap stats.
+`pip` installs packages first (on the box); `ensure_python=True` auto-installs Python (winget) if missing; `elevated`/`as_user` for full-token / interactive-desktop execution; `kill_on_timeout=True` kills the remote python process when `timeout` expires instead of leaving it running. `detach=True` launches the job fire-and-forget in a Scheduled Task (as SYSTEM; not compatible with `as_user`), returns `task`, `job_id`, and `stdout_log`/`stderr_log`, and survives the MCP client disconnecting — check with `task_status(task)`, cancel with `task_stop(task)`, read logs with `tail_file`. On POSIX it starts under `nohup` and returns `pid`, `job_id`, and logs. `max_output` caps each stream server-side (`0` = server default, `-1` = unlimited) and `plain_text=True` (or `WINRDP_PLAIN_TEXT=1`) returns stdout as a plain string; `truncated`/`stdout_bytes`/`stderr_bytes` report cap stats.
 ```python
 run_python(code: str, host: Optional[str] = None, args: str = "", pip: str = "",
            ensure_python: bool = True, elevated: bool = False, as_user: bool = False,
@@ -308,7 +308,7 @@ run_script(content: str, interpreter: str = "auto", host: Optional[str] = None,
 ```
 
 #### `run_sh` — mutating
-Run a POSIX shell command on a Linux/macOS SSH host (`sh -lc`). Windows hosts return a clear error — use `run_powershell`/`run_cmd` there.
+Run a POSIX shell command on a Linux/macOS SSH host (`sh -lc`). Windows hosts return a clear error — use `run_powershell`/`run_cmd` there. Output is capped by the server default and returns `truncated`/`stdout_bytes`/`stderr_bytes`; use `run_script(interpreter="sh", max_output=..., plain_text=...)` for per-call overrides.
 ```python
 run_sh(script: str, host: Optional[str] = None, timeout: int = 600)
 ```
@@ -359,7 +359,7 @@ file_search(path: str, pattern: str = "*", host: Optional[str] = None,
 ```
 
 #### `file_upload` — mutating
-Upload a local file to a box with SHA-256 verification. Channels: `auto` (fast SMB/SFTP/local, else chunked WinRM), `http` (box pulls from a one-shot token-authenticated controller HTTP endpoint with Range resume + optional gzip; `http_bind`/`http_port`/`http_host`, `allow_firewall=True` adds/removes a temporary operator inbound rule; set `WINRDP_HTTP_AUTO_MB` to auto-pick HTTP for large files with no fast channel), `chunked` (force gzip+resume WinRM chunks, using WinRS env-var chunks for ~7.5x fewer round-trips), or `smb`/`sftp`/`local` (require that channel). Set `compress=False` to skip gzip.
+Upload a local file to a box with SHA-256 verification. Channels: `auto` (fast SMB/SFTP/local, else chunked WinRM), `http` (box pulls from a one-shot token-authenticated controller HTTP endpoint with Range resume + optional gzip; `http_bind`/`http_port`/`http_host`, `allow_firewall=True` adds/removes a temporary operator inbound rule; bind defaults to auto = the operator interface IP routed to the box, loopback for a local target; set `WINRDP_HTTP_AUTO_MB` to auto-pick HTTP for large files with no fast channel), `chunked` (force gzip+resume WinRM chunks, using WinRS env-var chunks for ~7.5x fewer round-trips), or `smb`/`sftp`/`local` (require that channel). Set `compress=False` to skip gzip.
 
 The size is checked **before any bytes move**: over chunked anything above 25 MB is refused with the measured size; over a fast channel the ceiling is 1 GB. Override with `max_mb` (`max_mb=0` disables) or `force=True`.
 
@@ -1271,16 +1271,19 @@ processes:   [{pid, ppid, command_line, executable, created, first_seen,
 connections: [{pid, protocol, local_address, local_port, remote_address,
                remote_port, state}]
 files:       {watched_roots, new, modified, removed, truncated, max_files}
+truncation:  processes_truncated, connections_truncated (booleans)
 ```
-Default `watch_paths`: `%ProgramData%`, `%TEMP%`, `%APPDATA%`, `%USERPROFILE%\Desktop` (override with `WINRDP_MONITOR_WATCH_PATHS`).
+Default `watch_paths`: `%ProgramData%`, `%TEMP%`, `%APPDATA%`, `%USERPROFILE%\Desktop` (override with `WINRDP_MONITOR_WATCH_PATHS`). Process and connection lists default to 500 items each (`WINRDP_MONITOR_MAX_PROCESSES` / `WINRDP_MONITOR_MAX_CONNECTIONS`); pass `max_processes=0` / `max_connections=0` for unlimited, or a positive cap per call. Truncation is reported explicitly via `processes_truncated` / `connections_truncated`.
 
 #### `run_and_monitor` — mutating
-Launch a command (`mode`: `process` direct Start-Process, `shell` Explorer-like, `cmd` via cmd.exe /c) and poll on-box for `duration` seconds (`interval` poll step; `stop_when_exit=True` ends after the root and tracked children exit, with `exit_grace`; `kill_on_end=True` kills the tracked tree). `include_udp`/`include_modified`/`include_removed` broaden capture; `max_depth`/`max_files` cap file scanning. `elevated=True` runs launcher+monitor as SYSTEM via Scheduled Task, `as_user=True` in the interactive desktop session. `timeout=0` auto-sizes to `duration + 120`; watches longer than ~150 s over plain WinRM automatically run through a scheduled task.
+Launch a command (`mode`: `process` direct Start-Process, `shell` Explorer-like, `cmd` via cmd.exe /c) and poll on-box for `duration` seconds (`interval` poll step; `stop_when_exit=True` ends after the root and tracked children exit, with `exit_grace`; `kill_on_end=True` kills the tracked tree). `include_udp`/`include_modified`/`include_removed` broaden capture; `max_depth`/`max_files` cap file scanning and `max_processes`/`max_connections` cap the returned process tree/endpoints (None = env defaults of 500; 0 = unlimited). `elevated=True` runs launcher+monitor as SYSTEM via Scheduled Task, `as_user=True` in the interactive desktop session. `timeout=0` auto-sizes to `duration + 120`; watches longer than ~150 s over plain WinRM automatically run through a scheduled task.
 ```python
 run_and_monitor(command: str, args: str = "", host: Optional[str] = None,
                 cwd: str = "", mode: str = "process", duration: int = 30,
                 interval: float = 0.5, watch_paths: Optional[list[str]] = None,
                 max_depth: int = 3, max_files: int = 5000,
+                max_processes: Optional[int] = None,
+                max_connections: Optional[int] = None,
                 include_network: bool = True, include_udp: bool = False,
                 include_modified: bool = False, include_removed: bool = False,
                 stop_when_exit: bool = True, exit_grace: float = 1.0,
@@ -1290,12 +1293,13 @@ run_and_monitor(command: str, args: str = "", host: Optional[str] = None,
 ```
 
 #### `monitor_process` — mutating
-Observe an existing process for `duration` seconds; select by `pid` or image `name` (all matches become roots). Same CIM poller/capture as `run_and_monitor`, including `watch_paths` and optional `kill_on_end=True`. `elevated`/`session_id` supported.
+Observe an existing process for `duration` seconds; select by `pid` or image `name` (all matches become roots). Same CIM poller/capture as `run_and_monitor`, including `watch_paths`, `max_processes`/`max_connections` caps, and optional `kill_on_end=True`. `session_id` supported.
 ```python
 monitor_process(pid: Optional[int] = None, name: Optional[str] = None,
                 host: Optional[str] = None, duration: int = 10, interval: float = 0.5,
                 watch_paths: Optional[list[str]] = None, max_depth: int = 3,
-                max_files: int = 5000, include_network: bool = True,
+                max_files: int = 5000, max_processes: Optional[int] = None,
+                max_connections: Optional[int] = None, include_network: bool = True,
                 include_udp: bool = False, include_modified: bool = False,
                 include_removed: bool = False, stop_when_exit: bool = True,
                 exit_grace: float = 1.0, kill_on_end: bool = False,

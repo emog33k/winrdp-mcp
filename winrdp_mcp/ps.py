@@ -102,7 +102,8 @@ def cap_output(text: str, limit: int) -> tuple[str, bool, int]:
     if limit <= 0 or len(raw) <= limit:
         return raw, False, nbytes
     return (raw[:limit] + f"\n... [truncated {len(raw) - limit} chars; "
-                          "pass max_output=0 for the full output]", True, nbytes)
+                          "pass max_output=-1 (or set WINRDP_DEFAULT_MAX_OUTPUT=0) "
+                          "for the full output]", True, nbytes)
 
 
 def encode_command(script: str) -> str:

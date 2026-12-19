@@ -106,11 +106,51 @@ def baseline_default_paths() -> list[str]:
 
 
 def http_transfer_bind() -> str:
+    """Bind address for the HTTP pull channel; ''/'auto' = operator IP routed to target."""
     return env_str("WINRDP_HTTP_TRANSFER_BIND", "")
 
 
 def http_transfer_port() -> int:
     return env_int("WINRDP_HTTP_TRANSFER_PORT", 0)
+
+
+DEFAULT_MAX_OUTPUT = 50_000
+
+
+def default_max_output() -> int:
+    """Global server-side output cap for script/cmd runners (chars; 0 = unlimited).
+
+    ``WINRDP_DEFAULT_MAX_OUTPUT`` overrides the 50,000-character default. Tools accept
+    ``max_output=-1`` to request the full output for one call.
+    """
+    return max(0, env_int("WINRDP_DEFAULT_MAX_OUTPUT", DEFAULT_MAX_OUTPUT))
+
+
+def resolve_max_output(max_output: Optional[int] = None) -> int:
+    """Resolve a tool's ``max_output`` argument to a character limit.
+
+    positive value -> explicit cap; negative -> unlimited; 0/None -> server default.
+    """
+    if max_output is not None:
+        try:
+            v = int(max_output)
+        except (TypeError, ValueError):
+            v = 0
+        if v < 0:
+            return 0
+        if v > 0:
+            return v
+    return default_max_output()
+
+
+def monitor_max_processes() -> int:
+    """Default cap on tracked processes returned by monitor tools (env configurable)."""
+    return max(0, min(100_000, env_int("WINRDP_MONITOR_MAX_PROCESSES", 500)))
+
+
+def monitor_max_connections() -> int:
+    """Default cap on tracked network connections returned by monitor tools."""
+    return max(0, min(100_000, env_int("WINRDP_MONITOR_MAX_CONNECTIONS", 500)))
 
 
 def scripts_dir() -> Path:

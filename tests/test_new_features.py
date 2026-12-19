@@ -12,7 +12,7 @@ import threading
 
 import pytest
 
-from winrdp_mcp import elevation, ps, transfer
+from winrdp_mcp import config, elevation, ps, transfer
 from winrdp_mcp.context import Context
 from winrdp_mcp.tools import baseline, files, gui, monitor, provisioning, scripting, system, windows
 from winrdp_mcp.transports import ExecResult, TransportError
@@ -241,6 +241,7 @@ def test_run_and_monitor_local_captures_process_and_new_file(local_tools, tmp_pa
     assert any(p["pid"] == r["root_pid"] for p in r["processes"])
     assert any(f["path"].casefold() == str(made).casefold() for f in r["files"]["new"])
     assert r["connections"] == []
+    assert r["processes_truncated"] is False and r["connections_truncated"] is False
 
 
 def test_baseline_compare_helpers():
@@ -434,3 +435,78 @@ def test_batch_tool_runs_calls_and_reports_errors():
         assert "unknown tool" in data["results"][1]["error"]
     finally:
         ctx.close()
+
+
+# --------------------------------------------------------------- default limits / bind hardening
+def test_http_bind_defaults_to_routed_interface(monkeypatch):
+    from winrdp_mcp.tools import files
+
+    monkeypatch.delenv("WINRDP_HTTP_TRANSFER_BIND", raising=False)
+    monkeypatch.setattr(transfer, "local_ip_for", lambda h: "10.1.2.3")
+    assert files._http_bind_and_advertised(None, "203.0.113.10", None) == (
+        "10.1.2.3", "10.1.2.3")
+    assert files._http_bind_and_advertised("auto", "203.0.113.10", None) == (
+        "10.1.2.3", "10.1.2.3")
+    assert files._http_bind_and_advertised(None, "127.0.0.1", None) == (
+        "127.0.0.1", "127.0.0.1")
+    assert files._http_bind_and_advertised(None, "localhost", None) == (
+        "127.0.0.1", "127.0.0.1")
+    # explicit wildcard is respected, but the advertised URL still uses the routed IP
+    assert files._http_bind_and_advertised("0.0.0.0", "203.0.113.10", None) == (
+        "0.0.0.0", "10.1.2.3")
+    # explicit interface IP is both bound and advertised; http_host overrides advertisement
+    assert files._http_bind_and_advertised("192.168.1.5", "203.0.113.10", None) == (
+        "192.168.1.5", "192.168.1.5")
+    assert files._http_bind_and_advertised("192.168.1.5", "203.0.113.10", "files.lab") == (
+        "192.168.1.5", "files.lab")
+    # no usable route -> fall back to wildcard rather than a loopback-only bind
+    monkeypatch.setattr(transfer, "local_ip_for", lambda h: "127.0.0.1")
+    assert files._http_bind_and_advertised(None, "203.0.113.10", None) == (
+        "0.0.0.0", "127.0.0.1")
+
+
+def test_default_output_limit_resolution(monkeypatch):
+    monkeypatch.delenv("WINRDP_DEFAULT_MAX_OUTPUT", raising=False)
+    assert config.DEFAULT_MAX_OUTPUT == 50_000
+    assert config.resolve_max_output() == 50_000
+    assert config.resolve_max_output(0) == 50_000
+    assert config.resolve_max_output(10) == 10
+    assert config.resolve_max_output(-1) == 0
+    monkeypatch.setenv("WINRDP_DEFAULT_MAX_OUTPUT", "1234")
+    assert config.resolve_max_output(0) == 1234
+    assert config.resolve_max_output(None) == 1234
+    assert config.resolve_max_output(99) == 99
+    assert config.resolve_max_output(-1) == 0
+    monkeypatch.setenv("WINRDP_DEFAULT_MAX_OUTPUT", "0")
+    assert config.resolve_max_output(0) == 0
+
+
+@needs_windows
+def test_default_output_cap_applies_and_can_be_disabled(local_tools, monkeypatch):
+    fns, _ = local_tools
+    monkeypatch.setenv("WINRDP_DEFAULT_MAX_OUTPUT", "4")
+    r = fns["run_powershell"]("Write-Output 'abcdef'", host="_nf_local")
+    assert r["truncated"] is True and "abcdef" not in r["stdout"]
+    r_all = fns["run_powershell"]("Write-Output 'abcdef'", host="_nf_local", max_output=-1)
+    assert r_all["truncated"] is False and "abcdef" in r_all["stdout"]
+    c = fns["run_cmd"]("echo abcdef", host="_nf_local")
+    assert c["truncated"] is True
+    pr = fns["run_python"]("print('abcdef')", host="_nf_local")
+    assert pr["truncated"] is True and "abcdef" not in pr["stdout"]
+
+
+def test_monitor_limits_body_and_validation(local_tools, monkeypatch):
+    body = monitor._monitor_body(launch=True, command="cmd.exe", max_processes=3,
+                                 max_connections=4)
+    assert "$__maxProcs=3" in body and "$__maxConns=4" in body
+    assert "processes_truncated=[bool]$script:__procTrunc" in body
+    assert "connections_truncated=[bool]$script:__connTrunc" in body
+    monkeypatch.setenv("WINRDP_MONITOR_MAX_PROCESSES", "77")
+    monkeypatch.setenv("WINRDP_MONITOR_MAX_CONNECTIONS", "88")
+    assert config.monitor_max_processes() == 77
+    assert config.monitor_max_connections() == 88
+    fns, _ = local_tools
+    assert "max_processes" in fns["run_and_monitor"](
+        "cmd.exe", max_processes=-1, host="_nf_local")["error"]
+    assert "max_connections" in fns["monitor_process"](
+        pid=1, max_connections=100001, host="_nf_local")["error"]

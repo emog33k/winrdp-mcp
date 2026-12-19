@@ -60,8 +60,9 @@ def _sh_pip_args(packages: str) -> str:
 def _fmt_exec(alias: str, r, *, python: Optional[str] = None, interpreter: Optional[str] = None,
               max_output: int = 0, plain_text: Optional[bool] = None) -> Any:
     """Format an ExecResult for a tool: plain stdout string or stats-enriched dict."""
-    out, cut_out, out_bytes = ps.cap_output(r.stdout, max_output)
-    err, cut_err, err_bytes = ps.cap_output(r.stderr, max_output)
+    limit = config.resolve_max_output(max_output)
+    out, cut_out, out_bytes = ps.cap_output(r.stdout, limit)
+    err, cut_err, err_bytes = ps.cap_output(r.stderr, limit)
     plain = config.env_bool("WINRDP_PLAIN_TEXT", False) if plain_text is None else bool(plain_text)
     if plain:
         return out
@@ -309,8 +310,7 @@ def register(mcp, ctx) -> None:
             return {"host": alias,
                     "error": "host has no POSIX shell; use run_powershell/run_cmd for Windows"}
         r = t.run_sh(script, timeout=timeout)
-        return {"host": alias, "interpreter": "sh", "stdout": r.stdout, "stderr": r.stderr,
-                "rc": r.rc}
+        return _fmt_exec(alias, r, interpreter="sh")
 
     @mcp.tool
     def run_node(code: str, host: Optional[str] = None, args: str = "", timeout: int = 300,

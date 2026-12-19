@@ -35,14 +35,15 @@ def register(mcp, ctx) -> None:
         max_output: int = 0,
         plain_text: Optional[bool] = None,
     ) -> Any:
-        """Run a PowerShell script on a box (remote; never local unless host uses transport=local). elevated=True runs with a full token (Scheduled Task only when needed; loopback=True forces it); as_user=True runs in the interactive desktop session (session_id optional); detach=True survives disconnect and returns task+logs; kill_on_timeout=True kills the process tree; max_output caps output; plain_text returns stdout as a string. Errors fail with rc=1. Returns {stdout, stderr, rc, truncated, stdout_bytes, stderr_bytes}."""
+        """Run a PowerShell script on a box (remote; never local unless host uses transport=local). elevated=True runs with a full token (Scheduled Task only when needed; loopback=True forces it); as_user=True runs in the interactive desktop session (session_id optional); detach=True survives disconnect and returns task+logs; kill_on_timeout=True kills the process tree; max_output caps each stream (0=server default 50000 chars, -1=unlimited); plain_text returns stdout as a string. Errors fail with rc=1. Returns {stdout, stderr, rc, truncated, stdout_bytes, stderr_bytes}."""
         if detach:
             return ctx.run_detached(script, host=host)
         r = ctx.exec_ps(script, host=host, elevated=elevated, as_user=as_user,
                         session_id=session_id, loopback=loopback, timeout=timeout,
                         kill_on_timeout=kill_on_timeout, wrap=True)
-        out, cut_out, out_bytes = ps.cap_output(r.stdout, max_output)
-        err, cut_err, err_bytes = ps.cap_output(r.stderr, max_output)
+        limit = config.resolve_max_output(max_output)
+        out, cut_out, out_bytes = ps.cap_output(r.stdout, limit)
+        err, cut_err, err_bytes = ps.cap_output(r.stderr, limit)
         effective_plain = (config.env_bool("WINRDP_PLAIN_TEXT", False)
                            if plain_text is None else bool(plain_text))
         if effective_plain:
@@ -55,11 +56,13 @@ def register(mcp, ctx) -> None:
     def run_cmd(command: str, host: Optional[str] = None, timeout: int = 120,
                 max_output: int = 0) -> ExecResult:
         """Run a cmd.exe command line on a box. Returns {stdout, stderr, rc, truncated,
-        stdout_bytes, stderr_bytes} (`max_output` caps each stream server-side; 0 = no cap)."""
+        stdout_bytes, stderr_bytes} (`max_output` caps each stream server-side;
+        0 = server default 50000 chars, -1 = unlimited)."""
         t = ctx.transport_for(host)
         r = t.run_cmd(command, timeout=timeout)
-        out, cut_out, out_bytes = ps.cap_output(r.stdout, max_output)
-        err, cut_err, err_bytes = ps.cap_output(r.stderr, max_output)
+        limit = config.resolve_max_output(max_output)
+        out, cut_out, out_bytes = ps.cap_output(r.stdout, limit)
+        err, cut_err, err_bytes = ps.cap_output(r.stderr, limit)
         return {"stdout": out, "stderr": err, "rc": r.rc,
                 "truncated": cut_out or cut_err,
                 "stdout_bytes": out_bytes, "stderr_bytes": err_bytes}

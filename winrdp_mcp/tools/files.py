@@ -92,8 +92,12 @@ def _execute_remote(ctx, host, path: str, *, args: str = "", cwd: str = "",
         cmd = f"& {ps.ps_string(path)} {args}".strip()
         r = ctx.exec_ps(cmd, host=host, elevated=elevated, as_user=as_user,
                         session_id=session_id, timeout=timeout)
-        return {"waited": True, "stdout": r.stdout, "stderr": r.stderr,
-                "rc": r.rc, "exit_code": r.rc}
+        limit = config.resolve_max_output(0)
+        out, cut_out, out_bytes = ps.cap_output(r.stdout, limit)
+        err, cut_err, err_bytes = ps.cap_output(r.stderr, limit)
+        return {"waited": True, "stdout": out, "stderr": err, "rc": r.rc,
+                "exit_code": r.rc, "truncated": cut_out or cut_err,
+                "stdout_bytes": out_bytes, "stderr_bytes": err_bytes}
     parts = [f"$p=Start-Process -FilePath {ps.ps_string(path)} -PassThru"]
     if args:
         parts.append(f" -ArgumentList {ps.ps_string(args)}")
@@ -133,6 +137,39 @@ def _decode_remote(ctx, host, encoded_path: str, dest_path: str, *, encoding: st
     return out if isinstance(out, dict) else {"raw": out}
 
 
+def _http_bind_and_advertised(http_bind: Optional[str], target_host: str,
+                              http_host: Optional[str]) -> tuple[str, str]:
+    """Resolve the controller HTTP server bind address and the URL host advertised to the box.
+
+    Default/auto binds only the operator interface IP routed to ``target_host`` (loopback for
+    a local target) instead of exposing the transfer server on 0.0.0.0. An explicit wildcard
+    bind is respected, and advertised URL host follows ``http_host``/explicit bind.
+    """
+    target = (target_host or "").strip()
+    target_lc = target.lower()
+    target_local = target_lc in ("", "localhost", "127.0.0.1", "::1")
+    raw = (http_bind if http_bind is not None else config.http_transfer_bind() or "").strip()
+    if not raw or raw.lower() == "auto":
+        if target_local:
+            bind = "127.0.0.1"
+        else:
+            routed = transfer.local_ip_for(target)
+            bind = routed if routed and not routed.startswith("127.") and routed != "::1" else "0.0.0.0"
+    else:
+        bind = raw
+    if http_host:
+        adv = http_host
+    elif bind in ("127.0.0.1", "localhost", "::1"):
+        adv = "127.0.0.1"
+    elif target_local and bind in ("0.0.0.0", "::", ""):
+        adv = "127.0.0.1"
+    elif bind in ("0.0.0.0", "::", ""):
+        adv = transfer.local_ip_for(target)
+    else:
+        adv = bind
+    return bind, adv
+
+
 def _http_upload(ctx, host, t, local_path: str, remote_path: str, data: bytes,
                  sha: str, *, compress: bool = True, timeout: int = 900,
                  resume: bool = True, http_bind: Optional[str] = None,
@@ -142,8 +179,8 @@ def _http_upload(ctx, host, t, local_path: str, remote_path: str, data: bytes,
 
     The box downloads with Range resume via .NET HttpWebRequest, verifies SHA-256 on-box,
     then moves the file into place. Paths: server binds to ``http_bind`` (default
-    ``WINRDP_HTTP_TRANSFER_BIND`` or 0.0.0.0); URL advertises ``http_host`` or the operator
-    interface IP routed to the box.
+    ``WINRDP_HTTP_TRANSFER_BIND`` or auto = operator IP routed to the box; loopback for a
+    local target); URL advertises ``http_host`` or that same interface IP.
     """
     if getattr(t, "is_posix", lambda: False)():
         return {"ok": False, "channel": "http", "needs_confirmation": False,
@@ -160,23 +197,13 @@ def _http_upload(ctx, host, t, local_path: str, remote_path: str, data: bytes,
                 f.write(gz)
             source = gz_path
             gzip_encoded = True
-    bind = http_bind if http_bind is not None else config.http_transfer_bind()
-    if not bind or bind.lower() == "auto":
-        bind = "0.0.0.0"
     port = int(http_port) if http_port is not None else config.http_transfer_port()
     try:
         h = ctx.resolve(host)
         target_host = getattr(h, "host", "") or ""
     except Exception:  # noqa: BLE001
         target_host = ""
-    if http_host:
-        adv = http_host
-    elif bind in ("127.0.0.1", "localhost", "::1"):
-        adv = "127.0.0.1"
-    elif target_host in ("", "localhost", "127.0.0.1", "::1"):
-        adv = "127.0.0.1"
-    else:
-        adv = transfer.local_ip_for(target_host)
+    bind, adv = _http_bind_and_advertised(http_bind, target_host, http_host)
     rule: Optional[dict] = None
     try:
         started = time.time()

@@ -275,7 +275,9 @@ baseline_restore  name="clean"  dry_run=true
 
 `run_and_monitor`/`monitor_process` poll CIM on the box (no helper pollution) and return the
 process tree with command lines and lifetimes, owned TCP/UDP endpoints, and file changes under
-the watched roots. Baselines snapshot Defender exclusions, scheduled tasks, processes, files
+the watched roots. Process and connection lists are capped (default 500 each;
+`max_processes`/`max_connections` per call or `WINRDP_MONITOR_MAX_PROCESSES`/`WINRDP_MONITOR_MAX_CONNECTIONS`)
+and report `processes_truncated`/`connections_truncated`. Baselines snapshot Defender exclusions, scheduled tasks, processes, files
 (with optional local backups), services, users, firewall rules, and startup entries; `diff`
 shows changes; `restore` can dry-run then re-add missing exclusions, delete added files/restore
 modified ones from backups, and unregister added tasks.
@@ -284,7 +286,9 @@ modified ones from backups, and unregister added tasks.
 
 Every script runner supports server-side output caps and encoding normalization
 (`run_powershell`/`run_python`/`run_script` expose `max_output`/`plain_text`, `run_cmd` exposes
-`max_output`, and `truncated`/`stdout_bytes`/`stderr_bytes` report what was clipped). Measure
+`max_output`, and `truncated`/`stdout_bytes`/`stderr_bytes` report what was clipped). Output is
+capped by default at 50 000 characters (`WINRDP_DEFAULT_MAX_OUTPUT`; set `0` to disable), and a
+single call can pass `max_output=-1` for unlimited or a positive value for an explicit cap. Measure
 what the server advertises to the model and what calls actually return:
 
 ```bash
@@ -324,11 +328,14 @@ All configuration is via environment variables (set them in the `env` block of y
 | `WINRDP_ENABLED_TOOLS` | CSV allowlist — if set, **only** these tools are registered. |
 | `WINRDP_DISABLED_TOOLS` | CSV blocklist — these tools are skipped (e.g. `reboot,file_delete`). |
 | `WINRDP_WINRM_OP_TIMEOUT` | WinRM per-operation timeout in seconds (default `180`; read timeout is derived as `+30`). |
+| `WINRDP_DEFAULT_MAX_OUTPUT` | Default server-side stdout/stderr cap in characters for script/cmd runners and file execute (default `50000`; `0` disables; per-call `max_output=-1` = unlimited). |
+| `WINRDP_MONITOR_MAX_PROCESSES` | Default cap on tracked processes returned by monitor tools (default `500`; `0` = unlimited). |
+| `WINRDP_MONITOR_MAX_CONNECTIONS` | Default cap on tracked TCP/UDP endpoints returned by monitor tools (default `500`; `0` = unlimited). |
 | `WINRDP_PLAIN_TEXT` | `1` makes script runners return stdout as a plain string by default (same as `plain_text=True`), avoiding nested JSON strings. |
 | `WINRDP_CONSOLE_ENCODING` | Default output encoding when auto-detection guesses wrong (e.g. `cp866`/`cp1251`). Per-host override: `add_host(console_encoding=...)`. |
 | `WINRDP_CONSOLE_ENCODING_FALLBACKS` | CSV of extra encodings tried after locale/OEM before the built-in fallbacks (`cp866,cp1251,cp1252`). |
 | `WINRDP_UPLOAD_ENV_CHUNK` | Base64 bytes per WinRS env-var chunk for chunked WinRM uploads (default `12000`, clamped 1024..28000). |
-| `WINRDP_HTTP_TRANSFER_BIND` | Bind address for the controller's one-shot HTTP upload server (default `0.0.0.0`). |
+| `WINRDP_HTTP_TRANSFER_BIND` | Bind address for the controller's one-shot HTTP upload server (default auto = operator interface IP routed to the target; loopback for a local target; `0.0.0.0` only on explicit request). |
 | `WINRDP_HTTP_TRANSFER_PORT` | Fixed port for that HTTP server (default `0` = ephemeral). |
 | `WINRDP_HTTP_AUTO_MB` | File size (MB) above which `file_upload(channel="auto")` with no fast channel automatically tries HTTP first. |
 | `WINRDP_MONITOR_WATCH_PATHS` | Semicolon- or comma-separated default file roots watched by `run_and_monitor`/`monitor_process` (default `%ProgramData%,%TEMP%,%APPDATA%,%USERPROFILE%\Desktop`). |

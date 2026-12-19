@@ -40,6 +40,8 @@ def _monitor_body(
     watch_paths: Optional[list[str]] = None,
     max_depth: int = 3,
     max_files: int = 5000,
+    max_processes: int = 0,
+    max_connections: int = 0,
     include_network: bool = True,
     include_udp: bool = False,
     include_modified: bool = False,
@@ -54,7 +56,8 @@ def _monitor_body(
     head = [
         "$ErrorActionPreference='Stop';",
         f"$__duration=[double]{float(duration)};$__interval=[Math]::Max(0.1,[double]{float(interval)});",
-        f"$__watch={roots_ps};$__maxDepth={int(max_depth)};$__maxFiles={int(max_files)};",
+        f"$__watch={roots_ps};$__maxDepth={int(max_depth)};$__maxFiles={int(max_files)};"
+        f"$__maxProcs={int(max_processes)};$__maxConns={int(max_connections)};",
         f"$__incNet={'$true' if include_network else '$false'};"
         f"$__incUdp={'$true' if include_udp else '$false'};"
         f"$__incMod={'$true' if include_modified else '$false'};"
@@ -140,7 +143,7 @@ def _monitor_body(
         "$__before=@{map=@{};truncated=$false;roots=@()};",
         "if(@($__watch).Count -gt 0){$__before=__Snap $__watch $__maxDepth $__maxFiles}",
         "$__started=(Get-Date);",
-        "$script:__tracked=@{};$script:__seen=@{};$script:__conns=@();$script:__connKeys=@{};$script:__netErr=$null;",
+        "$script:__tracked=@{};$script:__seen=@{};$script:__conns=@();$script:__connKeys=@{};$script:__netErr=$null;$script:__procTrunc=$false;$script:__connTrunc=$false;",
         "foreach($__rp in $__rootPids){$script:__tracked[[string]$__rp]=$true};",
         "function __PollOnce {",
         "  $__all=@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue);",
@@ -151,7 +154,9 @@ def _monitor_body(
         "    foreach($__pr in $__all){",
         "      $__k=[string]$__pr.ProcessId;",
         "      if($script:__tracked.ContainsKey($__k)){continue};",
-        "      if($script:__tracked.ContainsKey([string]$__pr.ParentProcessId)){$script:__tracked[$__k]=$true;$__changed=$true}",
+        "      if($script:__tracked.ContainsKey([string]$__pr.ParentProcessId)){"
+        "if($__maxProcs -gt 0 -and $script:__tracked.Count -ge $__maxProcs){$script:__procTrunc=$true;continue};"
+        "$script:__tracked[$__k]=$true;$__changed=$true}",
         "    }",
         "  };",
         "  $__now=(Get-Date);",
@@ -180,11 +185,13 @@ def _monitor_body(
         "          $__op=[int]$__c.OwningProcess;",
         "          if(-not $script:__tracked.ContainsKey([string]$__op)){continue};",
         "          $__key='tcp|'+$__c.LocalAddress+'|'+$__c.LocalPort+'|'+$__c.RemoteAddress+'|'+$__c.RemotePort+'|'+$__c.State+'|'+$__op;",
-        "          if(-not $script:__connKeys.ContainsKey($__key)){$script:__connKeys[$__key]=$true;",
+        "          if(-not $script:__connKeys.ContainsKey($__key)){",
+        "            if($__maxConns -gt 0 -and $script:__conns.Count -ge $__maxConns){$script:__connTrunc=$true}",
+        "            else{$script:__connKeys[$__key]=$true;",
         "            $script:__conns+=@{protocol='tcp';local_address=[string]$__c.LocalAddress;"
         "local_port=[int]$__c.LocalPort;remote_address=[string]$__c.RemoteAddress;"
         "remote_port=[int]$__c.RemotePort;state=[string]$__c.State;pid=$__op;"
-        "first_seen=$__now.ToString('o')}}",
+        "first_seen=$__now.ToString('o')}}}",
         "        }",
         "      };",
         "      if($__incUdp){",
@@ -192,10 +199,12 @@ def _monitor_body(
         "          $__op=[int]$__u.OwningProcess;",
         "          if(-not $script:__tracked.ContainsKey([string]$__op)){continue};",
         "          $__key='udp|'+$__u.LocalAddress+'|'+$__u.LocalPort+'|'+$__op;",
-        "          if(-not $script:__connKeys.ContainsKey($__key)){$script:__connKeys[$__key]=$true;",
+        "          if(-not $script:__connKeys.ContainsKey($__key)){",
+        "            if($__maxConns -gt 0 -and $script:__conns.Count -ge $__maxConns){$script:__connTrunc=$true}",
+        "            else{$script:__connKeys[$__key]=$true;",
         "            $script:__conns+=@{protocol='udp';local_address=[string]$__u.LocalAddress;"
         "local_port=[int]$__u.LocalPort;remote_address='';remote_port=0;state='';pid=$__op;"
-        "first_seen=$__now.ToString('o')}}",
+        "first_seen=$__now.ToString('o')}}}",
         "        }",
         "      }",
         "    }catch{if(-not $script:__netErr){$script:__netErr=$_.Exception.Message}}",
@@ -288,7 +297,9 @@ def _monitor_body(
         "cwd=" + ps.ps_string(cwd if launch else "") + ";mode=" + ps.ps_string(mode if launch else "") + ";"
         "duration_s=[math]::Round(($__ended-$__started).TotalSeconds,2);polls=$__polls;"
         "root_alive=[bool]$__rootAlive;root_exited=[bool]$__rootExit;exit_code=$__exitFinal;"
-        "processes=@($__procsOut);connections=@($__connOut);network_error=$script:__netErr;"
+        "processes=@($__procsOut);connections=@($__connOut);"
+        "processes_truncated=[bool]$script:__procTrunc;connections_truncated=[bool]$script:__connTrunc;"
+        "network_error=$script:__netErr;"
         "files=@{watched_roots=@($__watched);new=@($__new);modified=@($__modified);"
         "removed=@($__removed);truncated=[bool]$__ftr;max_files=$__maxFiles};"
         "killed_pids=@($__killed)}",
@@ -325,6 +336,8 @@ def register(mcp, ctx) -> None:
         watch_paths: Optional[list[str]] = None,
         max_depth: int = 3,
         max_files: int = 5000,
+        max_processes: Optional[int] = None,
+        max_connections: Optional[int] = None,
         include_network: bool = True,
         include_udp: bool = False,
         include_modified: bool = False,
@@ -337,7 +350,7 @@ def register(mcp, ctx) -> None:
         session_id: Optional[int] = None,
         timeout: int = 0,
     ) -> dict:
-        """Launch a command (mode process|shell|cmd) and watch it with on-box CIM polling for duration seconds (interval, stop_when_exit, exit_grace, kill_on_end). Captures the process tree (pid/ppid, command line, executable, lifetime_s, exit_code), TCP connections (include_udp adds UDP), and new files under watch_paths (max_depth/max_files; include_modified/include_removed). elevated/as_user/session_id supported; timeout=0 auto-sizes. Long watches run via a scheduled task."""
+        """Launch a command (mode process|shell|cmd) and watch it with on-box CIM polling for duration seconds (interval, stop_when_exit, exit_grace, kill_on_end). Captures the process tree (pid/ppid, command line, executable, lifetime_s, exit_code), TCP connections (include_udp adds UDP), and new files under watch_paths (max_depth/max_files; include_modified/include_removed). max_processes/max_connections cap captured items (0=unlimited; defaults WINRDP_MONITOR_MAX_PROCESSES/CONNECTIONS=500) with *_truncated flags. elevated/as_user/session_id supported; timeout=0 auto-sizes. Long watches run via a scheduled task."""
         V.enum(mode, {"process", "shell", "cmd"}, "mode")
         if not command.strip():
             return {"error": "provide command to launch"}
@@ -349,13 +362,22 @@ def register(mcp, ctx) -> None:
             return {"error": "max_depth must be between 0 and 64"}
         if not (1 <= int(max_files) <= 100000):
             return {"error": "max_files must be between 1 and 100000"}
+        eff_procs = (config.monitor_max_processes() if max_processes is None
+                     else int(max_processes))
+        if not (0 <= eff_procs <= 100000):
+            return {"error": "max_processes must be between 0 and 100000"}
+        eff_conns = (config.monitor_max_connections() if max_connections is None
+                     else int(max_connections))
+        if not (0 <= eff_conns <= 100000):
+            return {"error": "max_connections must be between 0 and 100000"}
         if elevated and as_user:
             return {"error": "elevated=True and as_user=True are mutually exclusive"}
         timeout = int(timeout) if timeout else int(duration) + 120
         body = _monitor_body(
             launch=True, command=command, args=args, cwd=cwd, mode=mode,
             duration=duration, interval=interval, watch_paths=watch_paths,
-            max_depth=max_depth, max_files=max_files, include_network=include_network,
+            max_depth=max_depth, max_files=max_files, max_processes=eff_procs,
+            max_connections=eff_conns, include_network=include_network,
             include_udp=include_udp, include_modified=include_modified,
             include_removed=include_removed, stop_when_exit=stop_when_exit,
             exit_grace=exit_grace, kill_on_end=kill_on_end)
@@ -372,6 +394,8 @@ def register(mcp, ctx) -> None:
         watch_paths: Optional[list[str]] = None,
         max_depth: int = 3,
         max_files: int = 5000,
+        max_processes: Optional[int] = None,
+        max_connections: Optional[int] = None,
         include_network: bool = True,
         include_udp: bool = False,
         include_modified: bool = False,
@@ -382,7 +406,7 @@ def register(mcp, ctx) -> None:
         session_id: Optional[int] = None,
         timeout: int = 0,
     ) -> dict:
-        """Observe an existing process for duration seconds. Select by pid or image name (all matches become roots). Same on-box CIM poller as run_and_monitor: process tree, owned TCP/UDP connections, file changes under watch_paths; kill_on_end=True kills the tracked tree. Works from any admin session."""
+        """Observe an existing process for duration seconds. Select by pid or image name (all matches become roots). Same on-box CIM poller as run_and_monitor: process tree, owned TCP/UDP connections, file changes under watch_paths; max_processes/max_connections cap captured items with *_truncated flags; kill_on_end=True kills the tracked tree. Works from any admin session."""
         if pid is None and not name:
             return {"error": "provide pid or name"}
         if not (0 <= int(duration) <= 3600):
@@ -393,10 +417,19 @@ def register(mcp, ctx) -> None:
             return {"error": "max_depth must be between 0 and 64"}
         if not (1 <= int(max_files) <= 100000):
             return {"error": "max_files must be between 1 and 100000"}
+        eff_procs = (config.monitor_max_processes() if max_processes is None
+                     else int(max_processes))
+        if not (0 <= eff_procs <= 100000):
+            return {"error": "max_processes must be between 0 and 100000"}
+        eff_conns = (config.monitor_max_connections() if max_connections is None
+                     else int(max_connections))
+        if not (0 <= eff_conns <= 100000):
+            return {"error": "max_connections must be between 0 and 100000"}
         timeout = int(timeout) if timeout else int(duration) + 120
         body = _monitor_body(
             launch=False, pid=pid, name=name or "", duration=duration, interval=interval,
             watch_paths=watch_paths, max_depth=max_depth, max_files=max_files,
+            max_processes=eff_procs, max_connections=eff_conns,
             include_network=include_network, include_udp=include_udp,
             include_modified=include_modified, include_removed=include_removed,
             stop_when_exit=stop_when_exit, exit_grace=exit_grace, kill_on_end=kill_on_end)
