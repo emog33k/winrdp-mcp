@@ -2,7 +2,7 @@
 
 How `winrdp-mcp` works internally — a map of the real modules for contributors and reviewers.
 
-`winrdp-mcp` is a [FastMCP](https://github.com/jlowin/fastmcp) server that provisions and administers Windows RDP boxes (Win10/11, Server 2016–2025) with **nothing pre-installed on the target**. It exposes **169 tools** (168 across seventeen modules plus the `batch` meta-tool, with `full`/`admin`/`rdp`/`core`/`dynamic` profiles), **6 prompts**, and **2 resources**, and reaches boxes over WinRM, SSH, SMB, or DCOM/WMI. This document traces a request from Claude down to the box and back, then describes each internal subsystem in the order the code layers on top of itself: transports → PowerShell marshaling → provisioning → elevation → execution context → vault → tooling → transfer/monitoring/baselines/token auditing → server registration.
+`winrdp-mcp` is a [FastMCP](https://github.com/jlowin/fastmcp) server that provisions and administers Windows RDP boxes (Win10/11, Server 2016–2025) with **nothing pre-installed on the target**. It exposes **182 tools** (181 across twenty modules plus the `batch` meta-tool, with `full`/`admin`/`rdp`/`core`/`dynamic` profiles), **6 prompts**, and **3 resources**, and reaches boxes over WinRM, SSH, SMB, or DCOM/WMI. This document traces a request from Claude down to the box and back, then describes each internal subsystem in the order the code layers on top of itself: transports → PowerShell marshaling → provisioning → elevation → execution context → vault → tooling → transfer/monitoring/baselines/token auditing → sessions/experiments/matrix/Defender lab/audit/compaction → server registration.
 
 Every path, port, env var, and function name below is taken from the source; file references point at the module that owns the behavior.
 
@@ -53,7 +53,7 @@ winrdp-mcp agent
 graph TD
     Claude["Claude / Claude Code (MCP client)"]
     subgraph server["FastMCP server — server.py"]
-        Tools["169 MCP tools<br/>tools/*.py + batch meta-tool"]
+        Tools["182 MCP tools<br/>tools/*.py + batch meta-tool"]
         Ctx["Context — context.py<br/>host resolution, transport cache,<br/>exec_ps / exec_json / run_long"]
     end
     subgraph exec["execution helpers"]
@@ -374,7 +374,7 @@ Each stage records a best-effort line in `REMOTE_TOOLS\_manifest.jsonl` (`{name,
 
 ### Safety annotations + allowlist wrapper
 
-`_install_tool_wrapper` monkeypatches `mcp.tool` so **every** registered tool gets MCP `ToolAnnotations` and honors two env allowlists. Across the `full` profile: **56 read-only, 29 destructive, 84 mutating** (including `batch`).
+`_install_tool_wrapper` monkeypatches `mcp.tool` so **every** registered tool gets MCP `ToolAnnotations` and honors two env allowlists. Across the `full` profile: **61 read-only, 33 destructive, 88 mutating** (including `batch`).
 
 - Tools in the **`READONLY`** set → `readOnlyHint=True, destructiveHint=False` (e.g. `system_info`, `list_hosts`, `rdp_status`, `screenshot`, `file_read`, `baseline_diff`, `defender_events`). Safe to auto-run.
 - Tools in the **`DESTRUCTIVE`** set → `destructiveHint=True` (e.g. `reboot`, `file_delete`, `kill_process`, `user_delete`, `rdp_disable`, `uninstall_software`, `clear_event_log`, `baseline_restore`, `defender_exclusions_set`). Clients should gate these behind confirmation.
@@ -435,8 +435,13 @@ These 0.2 subsystems sit on top of the transport/context layers and are register
 | `winrdp_mcp/toolsets.py` | `dynamic` profile core set + on-demand `list/enable/disable_toolset` manager |
 | `winrdp_mcp/config.py` | Data-dir/path resolution, remote staging paths, default ports, env helpers, output/monitor/baseline/HTTP defaults |
 | `winrdp_mcp/log.py` | stderr-only logging + secret redaction |
-| `winrdp_mcp/tools/` | 168 tools across `hosts`, `provisioning`, `system`, `scripting`, `files`, `admin`, `rdp`, `software`, `network`, `windows`, `gui`, `waiters`, `scheduling`, `tunnel`, `ops`, `monitor`, `baseline` — each exposes `register(mcp, ctx)`. `PROFILES` (`full`/`core`/`admin`/`rdp`) + `register_all(..., profile=)` gate modules; `dynamic` routes through `toolsets.py`; `batch` is added by `server.py` |
-| `winrdp_mcp/prompts.py` / `resources.py` | 6 MCP prompts (guided workflows) and 2 resources (inventory + live host summary) |
+| `winrdp_mcp/proxy.py` | Proxy normalization/detection/resolution, redaction and secret registration for operator-side proxy URLs |
+| `winrdp_mcp/sessions.py` | `SessionManager`/`ShellSession`: persistent Windows PowerShell runspace worker and POSIX SSH shell sessions |
+| `winrdp_mcp/scripts/session-worker.ps1` | On-box runspace loop worker uploaded for Windows persistent sessions |
+| `winrdp_mcp/audit.py` | Append-only rotated JSONL action audit log with recursive redaction and tail/filter helpers |
+| `winrdp_mcp/compact.py` | Output spill-to-disk, JSON response compaction envelope, key-aware redaction, outputs retention |
+| `winrdp_mcp/tools/` | 181 tools across `hosts`, `provisioning`, `system`, `scripting`, `files`, `admin`, `rdp`, `software`, `network`, `windows`, `gui`, `waiters`, `scheduling`, `tunnel`, `ops`, `monitor`, `baseline`, `experiment`, `matrix`, `sessions` — each exposes `register(mcp, ctx)`. `PROFILES` (`full`/`core`/`admin`/`rdp`) + `register_all(..., profile=)` gate modules; `dynamic` routes through `toolsets.py`; `batch` is added by `server.py` |
+| `winrdp_mcp/prompts.py` / `resources.py` | 6 MCP prompts (guided workflows) and 3 resources (inventory, live host summary, recent audit log) |
 
 ### Config surface (env vars)
 
@@ -445,7 +450,14 @@ These 0.2 subsystems sit on top of the transport/context layers and are register
 | `WINRDP_VAULT_KEY` | Fernet key or passphrase encrypting stored passwords (else machine-local `vault.key`) |
 | `WINRDP_HOME` | Override the per-user data dir (inventory, vault key, baselines, audit/metrics logs) |
 | `WINRDP_DEBUG` | `1`/`true`/`yes` → DEBUG logging to stderr |
-| `WINRDP_PROFILE` | `full` (default, 169), `dynamic` (48 start + toolsets), `admin` (134), `rdp` (113), `core` (95) |
+| `WINRDP_PROFILE` | `full` (default, 182), `dynamic` (58 start + toolsets), `admin` (147), `rdp` (115), `core` (105) |
+| `WINRDP_PROXY` | Default operator-side proxy for hosts with empty `proxy` (`auto`/`direct`/URL) |
+| `WINRDP_AUDIT_MAX_BYTES` / `WINRDP_AUDIT_BACKUPS` | Audit log rotation size (default 2 MiB) and backup count (default 3) |
+| `WINRDP_DOWNLOAD_CHUNK` | Chunk size for resumable chunked downloads (default 32768; clamped 1024..262144) |
+| `WINRDP_SESSION_IDLE_TIMEOUT` | Default idle expiry for persistent shell sessions (default 1800 s) |
+| `WINRDP_RESPONSE_MAX_CHARS` / `WINRDP_COMPACT_PREVIEW_CHARS` | Inline text result compaction threshold (default 60000; 0 disables) and preview size (default 4000) |
+| `WINRDP_SAVE_FULL_OUTPUT` | `0` disables spilling full/binary outputs to `<data dir>/outputs/` |
+| `WINRDP_OUTPUTS_MAX_FILE_BYTES` / `WINRDP_OUTPUTS_MAX_TOTAL_BYTES` / `WINRDP_OUTPUTS_MAX_FILES` / `WINRDP_OUTPUTS_MAX_AGE_DAYS` | Spilled-output file cap (default 10 MiB), directory budget (50 MiB), file count (200), and retention age (7 days) |
 | `WINRDP_ENABLED_TOOLS` | CSV allowlist — register only these tools |
 | `WINRDP_DISABLED_TOOLS` | CSV blocklist — skip these tools |
 | `WINRDP_WINRM_OP_TIMEOUT` | WinRM per-operation timeout in seconds (default 180; read timeout = +30) |
@@ -463,3 +475,15 @@ These 0.2 subsystems sit on top of the transport/context layers and are register
 | `WINRDP_TOOL_TITLES` | `1` includes human titles in tool annotations |
 | `WINRDP_CONFIRM_DESTRUCTIVE` | `1` enables MCP elicitation confirmation before destructive tools |
 | `WINRDP_AUDIT_LOG` | `0`/`false`/`off`/`no` disables the per-call audit JSONL log (`audit.log`) |
+| `WINRDP_AUDIT_MAX_BYTES` / `WINRDP_AUDIT_BACKUPS` | Rotation size (default 2 MiB) and number of backups (default 3) for `audit.log` |
+
+## 12. 0.3 subsystems
+
+- **Proxy awareness (`proxy.py`)** — `normalize_proxy`/`resolve_proxy`/`detect_proxy` turn a host's `proxy` field or `WINRDP_PROXY` into the `proxy=` argument for `winrm.Session` (`"legacy_requests"` preserves pywinrm env handling, a URL string selects a proxy, `None` forces direct). Bare `host:port`/port forms become `socks5h://127.0.0.1:<port>`; `"auto"` probes existing env then common local SOCKS5 ports. Proxy userinfo is encrypted at rest as `proxy_enc` in the vault and registered for log redaction. `provision.py` handles `winrm_auth="auto"` as NTLM first, then Basic only over HTTPS; `diagnostics.py` reports working direct/proxy/auth combinations; `transport_reset` calls `ctx.invalidate`.
+- **Persistent sessions (`sessions.py`, `tools/sessions.py`, `scripts/session-worker.ps1`)** — `SessionManager` owns `ShellSession` objects per host. Windows uses a detached worker (Scheduled Task) running a PowerShell runspace loop with an inbox/outbox command/result queue in a per-session directory under the hardened `REMOTE_SECURE` root (`ensure_remote_dirs(require_admin=True)` + per-session DACL, fresh creation), worker start directory passed as a parameterized argument, idle expiry, timeout pipeline stop, changed-env collection with secret masking, and cleanup on close/context close. POSIX SSH runs an interactive shell with private `umask 077` directories and `chmod 600` command files.
+- **Experiments and scoped cleanup (`tools/experiment.py`)** — `run_experiment` uploads/verifies a local file (or uses a remote path), runs it under `monitor._monitor_body`, captures before/after baseline + Run-key snapshots, attributes outbound TCP to tracked PIDs, queries Defender events (`1115/1116/1117/1006/2001/5007`) in the exact window with `_attribute_defender_events` PID/path attribution, optionally captures a screenshot, and writes a run manifest under `<WINRDP_HOME>/runs/`. `cleanup_preview`/`cleanup_apply(confirm=True)` revert recorded artifacts; names/paths are validated and protected system locations refused.
+- **Fleet matrix (`tools/matrix.py`)** — `run_matrix` dispatches per-host workers with daemon threads, bounded `max_parallel`, and queue timeout isolation (`_HOST_GRACE`) so a stuck host cannot stall the report. Uploaded files use unique per-host remote paths with SHA-256 verification and optional cleanup; results carry status/rc/stdout/stderr/duration plus summary and diff groups.
+- **Defender lab (`tools/windows.py`)** — shared `defender_events_query` supports event IDs, time window (`start_time`/`end_time`), ordering, and compact parsing. `defender_snapshot` combines status/preferences/exclusions/detections/threats/events; `defender_wait_events` polls with dedup and substring filters; `defender_scan_file` wraps `MpCmdRun -Scan -ScanType 3 -File` with fresh detections and scan-window events; `defender_realtime` refuses disabling without `confirm=True`.
+- **Encoding and resilient transfers (`ps.py`, `transports.py`)** — `decode_console` scores candidate code pages (cp866/cp1251/UTF-8/BOM, lazy remote OEM via `CurrentCulture.TextInfo.OEMCodePage`), cleans CLIXML/stderr, and is binary-safe. Chunked upload gzip uses `mtime=0` for deterministic resume; `download_to_file` uses `<local>.part` + `.part.json` identity, secure `O_NOFOLLOW`/0600 helpers, inode checks, fast-path hooks per transport, chunked `remote_stat`/`read_remote_chunk`, and verification. `sync_folder(delta=True)` compares remote size/mtime and hashes same-size files.
+- **Audit log (`audit.py`)** — JSONL append with rotation (`WINRDP_AUDIT_MAX_BYTES`/`WINRDP_AUDIT_BACKUPS`), recursive key-sensitive redaction (`redact_args`/`redact_value`), result summarization, and `tail` filtering. `tools/ops.py::audit_log_tail` and `resources.py` expose it.
+- **Output spill and compaction (`compact.py`)** — `spill_text` saves truncated command streams to private redacted files with preview notes; `compact_payload` builds the JSON envelope used by `_install_compact_middleware` for oversized text results; key-aware `redact_output_text` redacts JSON payloads and free text; saved files are capped (`WINRDP_OUTPUTS_MAX_FILE_BYTES`) and the outputs directory is pruned by age/count/total bytes. `save_binary_output` honors `WINRDP_SAVE_FULL_OUTPUT`; `screenshot`/`record_screen` avoid base64 unless `return_base64=True`.

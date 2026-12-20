@@ -25,12 +25,15 @@ The complete catalog of every tool exposed by the `winrdp-mcp` FastMCP server. E
 - [Ops](#ops-opspy--5-tools) — `winrdp_mcp/tools/ops.py`
 - [Behavior Monitoring](#behavior-monitoring-monitorpy--2-tools) — `winrdp_mcp/tools/monitor.py`
 - [Baselines](#baselines-baselinepy--4-tools) — `winrdp_mcp/tools/baseline.py`
+- [Experiments & Scoped Cleanup](#experiments--scoped-cleanup-experimentpy--3-tools) — `winrdp_mcp/tools/experiment.py`
+- [Fleet Matrix](#fleet-matrix-matrixpy--1-tool) — `winrdp_mcp/tools/matrix.py`
+- [Persistent Sessions](#persistent-sessions-sessionspy--4-tools) — `winrdp_mcp/tools/sessions.py`
 - [Batch meta-tool](#batch-meta-tool) — `winrdp_mcp/server.py`
 - [Prompts & resources](#prompts--resources)
 
 ## Safety classification
 
-Every tool carries an MCP `ToolAnnotations` safety hint, assigned from the `READONLY` and `DESTRUCTIVE` sets in `winrdp_mcp/server.py`. `openWorldHint` is `False` for tools whose reach stays inside the target box (`CLOSED_WORLD`) and `True` for everything else; `idempotentHint=True` is set for idempotent tools (`IDEMPOTENT`). Human-readable annotation titles are omitted by default to save schema tokens; set `WINRDP_TOOL_TITLES=1` to include them. MCP clients (Claude / Claude Code) use these hints to decide what to auto-run versus gate behind confirmation. The `full` profile has 56 read-only, 29 destructive, and 84 mutating tools (including `batch`).
+Every tool carries an MCP `ToolAnnotations` safety hint, assigned from the `READONLY` and `DESTRUCTIVE` sets in `winrdp_mcp/server.py`. `openWorldHint` is `False` for tools whose reach stays inside the target box (`CLOSED_WORLD`) and `True` for everything else; `idempotentHint=True` is set for idempotent tools (`IDEMPOTENT`). Human-readable annotation titles are omitted by default to save schema tokens; set `WINRDP_TOOL_TITLES=1` to include them. MCP clients (Claude / Claude Code) use these hints to decide what to auto-run versus gate behind confirmation. The `full` profile has 61 read-only, 33 destructive, and 88 mutating tools (including `batch`).
 
 | Class | Annotation | Meaning |
 | --- | --- | --- |
@@ -44,7 +47,7 @@ Tool visibility can be narrowed at startup: `WINRDP_ENABLED_TOOLS` (CSV allow-li
 
 | Group | Module | Tools | read-only | destructive | mutating |
 | --- | --- | --: | --: | --: | --: |
-| Hosts & Fleet | `hosts.py` | 9 | 3 | 2 | 4 |
+| Hosts & Fleet | `hosts.py` | 10 | 3 | 2 | 5 |
 | Provisioning / UAC / Tooling | `provisioning.py` | 11 | 2 | 2 | 7 |
 | System | `system.py` | 8 | 4 | 2 | 2 |
 | Scripting | `scripting.py` | 7 | 0 | 0 | 7 |
@@ -53,22 +56,25 @@ Tool visibility can be narrowed at startup: `WINRDP_ENABLED_TOOLS` (CSV allow-li
 | RDP | `rdp.py` | 12 | 2 | 5 | 5 |
 | Software | `software.py` | 4 | 1 | 1 | 2 |
 | Network | `network.py` | 8 | 5 | 1 | 2 |
-| Windows | `windows.py` | 18 | 8 | 5 | 5 |
+| Windows | `windows.py` | 21 | 10 | 6 | 5 |
 | GUI | `gui.py` | 17 | 5 | 0 | 12 |
 | Waiters | `waiters.py` | 4 | 4 | 0 | 0 |
 | Scheduling | `scheduling.py` | 6 | 1 | 2 | 3 |
 | Tunnel | `tunnel.py` | 3 | 1 | 0 | 2 |
-| Ops | `ops.py` | 5 | 4 | 0 | 1 |
+| Ops | `ops.py` | 6 | 5 | 0 | 1 |
 | Behavior Monitoring | `monitor.py` | 2 | 0 | 0 | 2 |
 | Baselines | `baseline.py` | 4 | 2 | 1 | 1 |
+| Experiments | `experiment.py` | 3 | 1 | 2 | 0 |
+| Fleet Matrix | `matrix.py` | 1 | 0 | 0 | 1 |
+| Persistent Sessions | `sessions.py` | 4 | 1 | 1 | 2 |
 | Batch meta-tool | `server.py` | 1 | 0 | 0 | 1 |
-| **Total** | | **169** | **56** | **29** | **84** |
+| **Total** | | **182** | **61** | **33** | **88** |
 
 ---
 
 ## Hosts & Fleet
 
-Multi-host inventory: add / list / select / remove / test / provision, plus parallel fan-out. Credentials are stored encrypted at rest (`winrdp_mcp/vault.py`, Fernet).
+Multi-host inventory: add / list / select / remove / test / provision / reset transport, plus parallel fan-out. Credentials and proxy credentials are stored encrypted at rest (`winrdp_mcp/vault.py`, Fernet).
 
 #### `add_host` — mutating
 Register a Windows box in the encrypted inventory (`transport`: `auto`/`winrm`/`ssh`/`local`; creds encrypted at rest).
@@ -78,10 +84,10 @@ add_host(alias: str, host: str, username: str = "", password: str = "", domain: 
          winrm_port: int = 5985, ssh_port: int = 22, rdp_port: int = 3389,
          winrm_cert_validation: str = "ignore", ssh_host_key_policy: str = "auto",
          console_encoding: str = "", tags: str = "", make_active: bool = True,
-         expected_name: str = "")
+         expected_name: str = "", proxy: str = "")
 ```
 
-`winrm_auth` is `ntlm` (default), `basic`, or empty to use `WINRDP_DEFAULT_WINRM_AUTH`. `console_encoding` overrides output decoding (e.g. `cp866`/`cp1251`) when a box's cmd.exe output is mojibake; empty auto-detects. `expected_name` is the expected `$env:COMPUTERNAME`; `test_host`/`provision_host` fail the identity step if the box reports a different name. `add_host` also warns when another alias already points at the same address.
+`winrm_auth` is `ntlm` (default), `basic`, `auto` (try NTLM then Basic fallback, the latter only over HTTPS), or empty to use `WINRDP_DEFAULT_WINRM_AUTH`. `proxy` selects the operator-side proxy: `""` keeps legacy pywinrm env handling (or `WINRDP_PROXY`), `auto` detects existing proxy env or common local SOCKS5 ports, `direct` bypasses proxies, or pass an explicit URL such as `socks5h://127.0.0.1:7897`; credentials in the URL are encrypted at rest (`proxy_enc`) and redacted. `console_encoding` overrides output decoding (e.g. `cp866`/`cp1251`) when a box's cmd.exe output is mojibake; empty auto-detects. `expected_name` is the expected `$env:COMPUTERNAME`; `test_host`/`provision_host` fail the identity step if the box reports a different name. `add_host` also warns when another alias already points at the same address.
 
 #### `list_hosts` — read-only
 List all registered boxes (passwords redacted) and which one is active.
@@ -106,6 +112,14 @@ Prove a box is actually healthy, not just that one command returned rc=0. Runs t
 ```python
 test_host(host: Optional[str] = None, expected_name: Optional[str] = None)
 ```
+
+#### `transport_reset` — mutating
+Drop cached transport connections and reconnect on the next call without restarting the MCP server — useful after changing a host's proxy, auth, or network route. Omit `host` for the active host; pass `host="*"` to reset every registered host.
+```python
+transport_reset(host: Optional[str] = None)
+```
+
+`diagnose_host(host=None)` is a connectivity doctor: detects an intercepting proxy/VPN, lists WinRM auth schemes, tries direct and proxy-aware combinations, classifies the real error, probes SSH, and returns a verdict with concrete fixes.
 
 #### `provision_host` — mutating
 Zero-config provision: climb the WinRM → SSH → SMB/WMI → bootstrap ladder to make a box remotely manageable no matter its state.
@@ -210,7 +224,7 @@ Run a PowerShell script on a box — the universal escape hatch. Runs **remotely
 
 `kill_on_timeout=True` kills the remote process and its children when `timeout` expires. By default a timeout only abandons the request — the script **keeps running** on the box, holding its locks. Not available with `as_user=True` (use `task_stop` there).
 
-The script runs with `$ErrorActionPreference='Stop'`, so a non-terminating error fails with rc=1. `session_id` picks an interactive session with `as_user=True`. `max_output` caps stdout/stderr server-side and sets `truncated`/`stdout_bytes`/`stderr_bytes`: `0` uses the server default (`WINRDP_DEFAULT_MAX_OUTPUT`, 50 000 chars), a positive number is an explicit cap, and `-1` means unlimited (set `WINRDP_DEFAULT_MAX_OUTPUT=0` to disable the default globally). `plain_text=True` (or `WINRDP_PLAIN_TEXT=1`) returns stdout as a plain string instead of a wrapper object. Output encoding is auto-normalized (UTF-8, UTF-16 BOM, locale/OEM, or host `console_encoding` / `WINRDP_CONSOLE_ENCODING`).
+The script runs with `$ErrorActionPreference='Stop'`, so a non-terminating error fails with rc=1. `session_id` picks an interactive session with `as_user=True`. `max_output` caps stdout/stderr server-side and sets `truncated`/`stdout_bytes`/`stderr_bytes`: `0` uses the server default (`WINRDP_DEFAULT_MAX_OUTPUT`, 50 000 chars), a positive number is an explicit cap, and `-1` means unlimited (set `WINRDP_DEFAULT_MAX_OUTPUT=0` to disable the default globally). When a stream is truncated, the full text is saved by default to an owner-only redacted file under `<data dir>/outputs/` and returned as `stdout_full_path`/`stderr_full_path`. `plain_text=True` (or `WINRDP_PLAIN_TEXT=1`) returns stdout as a plain string instead of a wrapper object. Output encoding is auto-normalized (UTF-8, UTF-16 BOM, locale/OEM heuristics for cp866/cp1251, or host `console_encoding` / `WINRDP_CONSOLE_ENCODING`).
 ```python
 run_powershell(script: str, host: Optional[str] = None, elevated: bool = False,
                as_user: bool = False, detach: bool = False, loopback: bool = False,
@@ -220,7 +234,7 @@ run_powershell(script: str, host: Optional[str] = None, elevated: bool = False,
 ```
 
 #### `run_cmd` — mutating
-Run a `cmd.exe` command line on a box. Returns `{stdout, stderr, rc, truncated, stdout_bytes, stderr_bytes}`; `max_output` caps each stream server-side (`0` = server default, `-1` = unlimited).
+Run a `cmd.exe` command line on a box. Returns `{stdout, stderr, rc, truncated, stdout_bytes, stderr_bytes}` plus `stdout_full_path`/`stderr_full_path` when a stream is spilled to disk; `max_output` caps each stream server-side (`0` = server default, `-1` = unlimited). Output decoding handles cp866/cp1251/UTF-8 and OEM code pages without mojibake.
 ```python
 run_cmd(command: str, host: Optional[str] = None, timeout: int = 120, max_output: int = 0)
 ```
@@ -245,10 +259,10 @@ event_log(log: str = "System", count: int = 50, level: Optional[str] = None,
 ```
 
 #### `screenshot` — read-only
-Capture the interactive RDP desktop of a box and return it as a PNG image (runs in the logged-on user's session; requires a connected RDP session).
+Capture the interactive RDP desktop of a box and return it as a PNG image block when a connected RDP session exists. Large base64 is avoided by default: if native image blocks are unavailable, the PNG is saved locally (owner-only) and its path/metadata returned; pass `return_base64=True` for `{"image_base64": ...}`.
 ```python
 screenshot(host: Optional[str] = None, monitor: int = 0,
-           session_id: Optional[int] = None)
+           session_id: Optional[int] = None, return_base64: bool = False)
 ```
 
 #### `reboot` — destructive
@@ -365,6 +379,8 @@ The size is checked **before any bytes move**: over chunked anything above 25 MB
 
 `safe_transfer=True` encodes the local bytes (`encoding`: `xor` default, `base64`, `gzip`, `gzip+xor`; `key` hex optional, random for xor) and uploads an opaque blob to `remote_path + '.enc'`. With `decode=True` the box atomically decodes → verifies SHA-256 → moves to `remote_path` (temp file + move), so Defender RTP never sees the raw file on the wire or before materialization. `decode=False` leaves only the encoded file and returns key/encoding. `execute=True` launches the decoded file (`wait=True` returns stdout/stderr/rc; `wait=False` returns pid); `cleanup_decoded=True` removes it after a waited run; `cleanup_encoded=True` removes the blob. `elevated`/`as_user`/`session_id` apply to `execute`.
 
+Chunked resume is deterministic (gzip timestamp fixed), so a resumed upload reuses the existing partial state instead of silently restarting. `resume=False` discards leftover `.gz.b64`/`.gz.state` files first; `cleanup_partial=True` removes them on failure.
+
 Returns `{ok, remote_path, bytes, channel, seconds, mbps, sha256, verified}` plus channel-specific fields (`compressed`, `downloaded_bytes`, `resumed`, `http_status`, `final_url` for HTTP; `encoding`, `key`, `encoded_bytes` for safe transfer; `exec` for execute).
 ```python
 file_upload(local_path: str, remote_path: str, host: Optional[str] = None,
@@ -377,7 +393,7 @@ file_upload(local_path: str, remote_path: str, host: Optional[str] = None,
             as_user: bool = False, session_id: Optional[int] = None,
             timeout: int = 900, resume: bool = True, http_bind: Optional[str] = None,
             http_port: Optional[int] = None, http_host: Optional[str] = None,
-            allow_firewall: bool = False)
+            allow_firewall: bool = False, cleanup_partial: bool = False)
 ```
 
 #### `write_encoded` — mutating
@@ -394,10 +410,13 @@ write_encoded(path: str, content: str = "", content_base64: str = "",
 ```
 
 #### `file_download` — mutating
-Download a file from a box to the operator machine, writing atomically (temp file in the destination directory then rename). Reports SHA-256/bytes/channel/throughput; fails without touching an existing destination if `expected_sha256` does not match; `overwrite=False` refuses to replace an existing local file.
+Download a file from a box to the operator machine atomically (temp then rename) with resumable chunked transfer, SHA-256 verification, size guard and progress. Partial bytes live in `<local_path>.part` plus `.part.json` identity metadata (exclusive 0600 creation, `O_NOFOLLOW`, regular-file/inode checks before replace/hash); they resume across calls when `resume=True`, and a changed remote file or failed resumed hash restarts once from zero. `cleanup_partial=True` removes them on failure. `expected_sha256` mismatch fails with `{ok:false, bytes, sha256, expected_sha256}` without touching an existing destination; `overwrite=False` refuses to replace an existing local file. `max_mb` overrides the channel ceiling (default: 1 GB fast channel / 100 MB chunked WinRM) unless `force=True`. Returns `{ok, local_path, bytes, sha256, verified, resumed, resumed_from, attempts, channel, seconds, mbps}`.
 ```python
 file_download(remote_path: str, local_path: str, host: Optional[str] = None,
-              timeout: int = 300, expected_sha256: str = "", overwrite: bool = True)
+              timeout: int = 300, expected_sha256: str = "",
+              overwrite: bool = True, resume: bool = True,
+              cleanup_partial: bool = False, max_mb: Optional[float] = None,
+              force: bool = False, mcp_ctx: Context | None = None)
 ```
 
 #### `file_delete` — destructive
@@ -498,15 +517,15 @@ Mirror a LOCAL operator folder to a box efficiently (scan → zip → upload →
 * **size guard** — if what remains exceeds the ceiling the call is refused *before zipping* and returns the measured size plus `largest_entries` / `largest_files`, so you can see what to exclude. Default ceiling: 1 GB over a fast SMB/SFTP channel, 25 MB over chunked WinRM. Set `max_mb` (`max_mb=0` disables) or pass `force=True`.
 * **`dry_run=True`** — return that manifest (file count, MB, largest entries, what the excludes dropped, `estimated_seconds`) and transfer nothing.
 
-`verify=True` checks the uploaded archive's SHA-256 on the box before expanding; `safe_transfer=True` uploads an encoded archive and decodes it atomically on the box before expansion (same `encoding`/`key` options as `file_upload`/`write_encoded`), for sample folders Defender would otherwise quarantine.
+`verify=True` checks the uploaded archive's SHA-256 on the box before expanding; `safe_transfer=True` uploads an encoded archive and decodes it atomically on the box before expansion (same `encoding`/`key` options as `file_upload`/`write_encoded`), for sample folders Defender would otherwise quarantine. `delta=True` compares a remote size/mtime manifest (and hashes same-size files) so only changed/new files are uploaded, skips the transfer entirely when nothing changed, and in `mirror=True` mode deletes stale remote files instead of wiping and re-uploading everything.
 
-On success returns the destination and file count plus `bytes_local`, `bytes_zip`, `compression`, `channel`, `upload_mbps`, `sha256`, `safe_transfer`, `verified` and a per-phase `seconds` breakdown (`zip` / `upload` / `expand`). Progress notifications are emitted for each phase (scan → zip → upload → expand) for clients that display them.
+On success returns the destination and file count plus `bytes_local`, `bytes_zip`, `compression`, `channel`, `upload_mbps`, `sha256`, `safe_transfer`, `verified`, a `delta` block (`enabled`, `unchanged`, `changed`, `deleted`, `scanned`, `remote_files`) and a per-phase `seconds` breakdown (`zip` / `upload` / `expand`). Progress notifications are emitted for each phase (scan → zip → upload → expand) for clients that display them.
 ```python
 sync_folder(local_path: str, remote_path: str, host: Optional[str] = None, mirror: bool = False,
             exclude: Optional[list[str]] = None, max_mb: Optional[float] = None,
             force: bool = False, dry_run: bool = False, timeout: int = 900,
             safe_transfer: bool = False, encoding: str = "xor", key: str = "",
-            verify: bool = True)
+            verify: bool = True, delta: bool = False)
 ```
 ```python
 # measure first, then sync what matters
@@ -907,9 +926,27 @@ defender_status(host: Optional[str] = None)
 ```
 
 #### `defender_realtime` — destructive
-Enable or disable Defender realtime protection. Runs elevated. (Tamper Protection may block disabling.)
+Enable or disable Defender realtime protection. Runs elevated. Disabling is destructive and requires explicit `confirm=True`; without it the call returns `{ok:false, needs_confirmation:true, realtime_enabled:null}` and makes no remote change. (Tamper Protection may block disabling.)
 ```python
-defender_realtime(enable: bool, host: Optional[str] = None)
+defender_realtime(enable: bool, host: Optional[str] = None, confirm: bool = False)
+```
+
+#### `defender_snapshot` — read-only
+Convenience security-lab snapshot: protection status (`RealTimeProtectionEnabled`, tamper, signatures, last scans), realtime-preference flags, exclusions (paths/extensions/processes/ips), active threats, recent quarantine detections, and recent Defender operational events (`since_hours`/`event_ids`). Runs elevated; compact structured dict.
+```python
+defender_snapshot(host: Optional[str] = None, include_events: bool = True,
+                   event_count: int = 20, since_hours: int = 24,
+                   event_ids: Optional[list[int]] = None)
+```
+
+#### `defender_wait_events` — read-only
+Wait for matching Defender operational events: polls up to `timeout` seconds (`poll_interval` 0.2..60), deduplicates events, and supports case-insensitive substring filters `threat_name`/`path`/`process`. New events are collected from `since_time` (ISO-8601; pass an experiment's `window.start` to correlate) or from now; `include_existing=True` with no `since_time` looks back 24 h. Returns `{ok, found, timed_out, elapsed_s, polls, window, event_ids, filters, events, count}` with progress updates.
+```python
+defender_wait_events(timeout: int = 120, poll_interval: float = 2.0,
+                      count: int = 200, event_ids: Optional[list[int]] = None,
+                      since_time: str = "", include_existing: bool = False,
+                      threat_name: str = "", path: str = "", process: str = "",
+                      host: Optional[str] = None)
 ```
 
 #### `defender_events` — read-only
@@ -974,6 +1011,13 @@ defender_history_clear(host: Optional[str] = None)
 Run a Defender scan. `scan_type`: QuickScan | FullScan. Runs elevated.
 ```python
 defender_scan(host: Optional[str] = None, scan_type: str = "QuickScan", timeout: int = 1800)
+```
+
+#### `defender_scan_file` — destructive
+Single-file Defender custom scan-and-wait (`MpCmdRun -Scan -ScanType 3 -File`), elevated and bounded by `timeout`. Returns scan rc/output (capped at 4000 chars unless `include_raw_output=True`), fresh detections since the scan started, Defender events in the exact scan window (`1115/1116/1117/1006/2001/5007`, matching the file path flagged separately), and `clean`/`threats_found` flags. By default remediation is allowed (Defender may quarantine/delete the file).
+```python
+defender_scan_file(path: str, host: Optional[str] = None, timeout: int = 600,
+                    include_events: bool = True, include_raw_output: bool = False)
 ```
 
 #### `env_get` — read-only
@@ -1114,10 +1158,11 @@ shell_execute(path: str, args: str = "", cwd: str = "",
 ```
 
 #### `record_screen` — read-only
-Record the desktop for a few seconds and return it as an animated GIF (frames downscaled to `max_width`). Keep it short.
+Record the desktop for a few seconds and return it as an animated GIF (frames downscaled to `max_width`). Keep it short. Large base64 is avoided by default: a native image block is returned when available, otherwise the GIF is saved locally (owner-only) and its path/metadata returned; pass `return_base64=True` to explicitly request `{"gif_base64": ...}`.
 ```python
 record_screen(host: Optional[str] = None, seconds: int = 5, fps: int = 4,
-              max_width: int = 960, session_id: Optional[int] = None)
+              max_width: int = 960, session_id: Optional[int] = None,
+              return_base64: bool = False)
 ```
 
 ---
@@ -1223,9 +1268,9 @@ port_forward_stop(local_port: int)
 
 ---
 
-## Ops (`ops.py`) — 5 tools
+## Ops (`ops.py`) — 6 tools
 
-High-level convenience reads/actions that compose what would otherwise be several manual calls: one-call health, a comfortable server baseline, and quick security reads.
+High-level convenience reads/actions that compose what would otherwise be several manual calls: one-call health, a comfortable server baseline, quick security reads, and the local audit-log tail.
 
 #### `health_report` — read-only
 One-call box health: OS/uptime, CPU/RAM, per-disk free, top processes, stopped auto-start services, recent System/Application errors, pending Windows Updates, and Defender status.
@@ -1257,6 +1302,13 @@ failed_logons(host: Optional[str] = None, count: int = 25)
 Listening TCP ports with the owning process — the box's exposed attack surface.
 ```python
 list_open_ports(host: Optional[str] = None, top: int = 100)
+```
+
+#### `audit_log_tail` — read-only
+Tail/search the local append-only MCP action audit log (`audit.log`, JSONL, recursively redacted args + result summary, rotated). Filters: exact `tool`, host `alias`, `query` substring; `limit` 1..1000. Returns `{path, enabled, count, entries}` oldest→newest.
+```python
+audit_log_tail(limit: int = 50, tool: str = "", host: Optional[str] = None,
+               query: str = "")
 ```
 
 ---
@@ -1350,6 +1402,86 @@ baseline_restore(name: str = "default", host: Optional[str] = None,
 
 ---
 
+## Experiments & Scoped Cleanup (`experiment.py`) — 3 tools
+
+One-call lab execution with an evidence report and scoped artifact revert. Run manifests are stored under `<WINRDP_HOME>/runs/`; cleanup refuses protected system paths and is idempotent.
+
+#### `run_experiment` — destructive
+Uploads `local_path` to `remote_path` with SHA-256 verification (or uses an existing `remote_path` when `local_path` is empty), launches `command`/`args` (default: `remote_path`) under monitoring, then reports:
+`upload`, `command`, `process` (root PID/PIDs, exit code, alive/exited/timed_out, duration, process tree, truncation), `network` (`tcp_outbound` connections attributed to tracked PIDs), `defender` (events `1115/1116/1117/1006/2001/5007` in the exact run window with `attribution={pids, remote_path_match}`, `attributed_count`, `tracked_pids`), `changes` (files/tasks/services/startup/registry Run keys), `files`, optional `screenshot`, `window` (`start`/`end` ISO timestamps) and `cleanup`. `cleanup=True` removes recorded artifacts; `cleanup=False` leaves them and returns `run_id` for `cleanup_preview`/`cleanup_apply`. `elevated` and `as_user` are mutually exclusive; `session_id` only with `as_user`. `tag` groups runs.
+
+```python
+run_experiment(local_path: str = "", remote_path: str = "", command: str = "",
+               args: str = "", host: Optional[str] = None, cwd: str = "",
+               wait_timeout: int = 60, elevated: bool = False, as_user: bool = False,
+               session_id: Optional[int] = None, cleanup: bool = True,
+               watch_paths: Optional[list[str]] = None, poll_interval: float = 0.5,
+               max_depth: int = 3, max_files: int = 5000,
+               include_screenshot: bool = False, tag: str = "")
+```
+
+#### `cleanup_preview` — read-only
+Preview artifacts an experiment created on a host (uploaded files, temp dirs, scheduled tasks, registry Run keys, firewall rules, services, processes). Select by `run_id` or by `tag`/`session`; `host` filters by alias. Never mutates the box; protected system paths are listed under `refused` instead of actions.
+```python
+cleanup_preview(run_id: str = "", host: Optional[str] = None,
+                tag: str = "", session: str = "")
+```
+
+#### `cleanup_apply` — destructive
+Apply cleanup for one run (`run_id`) or every run matching `tag`/`session`. Requires explicit `confirm=True`; without it returns `{ok:false, needs_confirmation:true, preview}` and makes no changes. Stops recorded processes (matching PID+name), unregisters added tasks, removes added firewall rules/services/Run-key values, and deletes uploaded files/temp dirs. Protected system paths are refused. Idempotent: already-cleaned items report `changed=false`.
+```python
+cleanup_apply(run_id: str = "", host: Optional[str] = None,
+              tag: str = "", session: str = "", confirm: bool = False)
+```
+
+---
+
+## Fleet Matrix (`matrix.py`) — 1 tool
+
+#### `run_matrix` — mutating
+Run the same local file or inline PowerShell across hosts selected by `aliases` (CSV) or `tag` with bounded parallelism (`max_parallel` 1..64) and isolated per-host timeouts (`timeout` 1..3600). Provide exactly one of `local_path` (uploaded to a unique remote path with SHA-256 verification, then run with `command`/`args`; default command is the uploaded path) or `script` (inline PowerShell). Returns `{ok, matrix_id, targets, summary, results, diff}` where `results` is keyed by alias with `ok`/`status` (`passed|failed|timeout|error`)/`rc`/`stdout`/`stderr`/`duration_s`/`upload`/`cleanup`/truncation bytes; `summary` counts passed/failed/timed_out/errors and timing; `diff` groups rc/stdout/stderr between hosts. `cleanup=True` removes the uploaded file after each host. `max_output` caps each stream (`0` = server default, `-1` = unlimited). `elevated`/`as_user` are mutually exclusive. Progress updates count completed hosts.
+```python
+run_matrix(aliases: str = "", tag: str = "", local_path: str = "",
+           script: str = "", remote_path: str = "", args: str = "",
+           command: str = "", timeout: int = 120, max_parallel: int = 8,
+           elevated: bool = False, as_user: bool = False, cleanup: bool = True,
+           max_output: int = 0)
+```
+
+---
+
+## Persistent Sessions (`sessions.py`) — 4 tools
+
+Keep shell state alive between calls: Windows hosts use a detached PowerShell runspace worker (survives WinRM reconnects, runs from a per-session private directory under the hardened `REMOTE_SECURE` root), POSIX SSH hosts use an interactive shell. Sessions close cleanly on `session_close` and are also cleaned when the server `Context` closes.
+
+#### `session_open` — mutating
+Open a persistent session. State (cwd, variables, functions, modules, process env) persists across `session_run` calls. `idle_timeout` seconds idle before the worker exits (0 = `WINRDP_SESSION_IDLE_TIMEOUT`, default 1800). Returns `session_id`, `host`, `shell`, `cwd`, `created_at`, `idle_timeout`.
+```python
+session_open(host: Optional[str] = None, cwd: str = "",
+             idle_timeout: int = 0)
+```
+
+#### `session_run` — mutating
+Run PowerShell (or POSIX shell) code in an existing session. Returns `ok`, `status` (`ok|error|timeout|cancelled`), `rc`, `stdout`, `stderr`, `truncated`, `cwd`, `env` (changed process env; secrets masked/redacted), `duration_s`. On timeout the worker stops the pipeline (`status=timeout`, `rc=124`) and the session stays usable. `max_output` caps output (`0` = server default, `-1` = unlimited); known secrets are redacted.
+```python
+session_run(session_id: str, script: str, timeout: int = 120,
+            max_output: int = 0)
+```
+
+#### `session_close` — destructive
+Close a session: stops the worker process tree, unregisters its task and removes its remote session staging directory. Safe on an already-closed/unknown id.
+```python
+session_close(session_id: str)
+```
+
+#### `session_list` — read-only
+List open sessions with `session_id`, `host`, `shell`, state/alive, `cwd`, changed `env` (secrets masked), timestamps and `idle_timeout`.
+```python
+session_list()
+```
+
+---
+
 ## Batch meta-tool
 
 #### `batch` — mutating
@@ -1382,3 +1514,4 @@ Beyond tools, the server exposes MCP **prompts** (user-invoked workflows) and **
 | --- | --- | --- |
 | `winrdp://hosts` | static | The registered inventory (passwords redacted) and which host is active. |
 | `winrdp://host/{alias}/info` | template | A compact live summary of one box (OS, build, CPU/RAM, disks, uptime). |
+| `winrdp://audit/recent` | static | Recent entries from the local redacted MCP action audit log. |

@@ -3,6 +3,94 @@
 All notable changes to winrdp-mcp are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); this project uses semantic versioning.
 
+## [0.3.0] — 2026-12-20
+
+Efficiency and reliability release: proxy-aware transport and auto-fallback, persistent
+shell sessions, one-call experiment/evidence reports with scoped cleanup, bounded fleet
+matrix runs, hardened encoding and resumable transfers, a Defender security-lab bundle, a
+redacted local audit log, and output spill/compaction. 182 tools (181 across 20 modules +
+the `batch` meta-tool); profiles: `full` 182, `dynamic` 58, `admin` 147, `rdp` 115,
+`core` 105.
+
+### Added
+- **Proxy-aware WinRM transport** (`proxy.py`, `Host.proxy`, `WINRDP_PROXY`): `""` keeps
+  legacy pywinrm env handling, `auto` detects existing proxy env or common local SOCKS5
+  ports, `direct` bypasses proxies, or pass an explicit URL (bare `host:port`/port becomes
+  `socks5h://127.0.0.1:...`). `winrm_auth="auto"` tries NTLM then Basic fallback only over
+  HTTPS (never Basic over plain HTTP); explicit `ntlm`/`basic` is respected. `transport_reset`
+  rebuilds cached connections after route/proxy changes; `diagnose_host` probes direct and
+  proxy-aware combinations and reports the working transport/auth/proxy. Proxy userinfo is
+  encrypted at rest (`proxy_enc`) and masked in logs/redacted host views.
+- **Persistent shell sessions** (`session_open`/`session_run`/`session_close`/`session_list`):
+  Windows PowerShell state persists across calls via a detached worker (runspace loop on a
+  per-session secure directory under `REMOTE_SECURE`, worker exits after idle timeout);
+  POSIX SSH uses an interactive shell. Per-call timeouts stop the pipeline while keeping the
+  session usable, output is capped, changed env is returned with secrets masked, and closing
+  stops the worker tree/task and removes remote staging. Sessions are cleaned on `close`.
+- **`run_experiment`**: one-call lab execution + evidence report. Uploads with SHA-256
+  verification (or uses an existing remote path), runs under monitoring, and reports the
+  process tree/PID/exit status, outbound TCP connections attributed to tracked PIDs, Defender
+  events `1115/1116/1117/1006/2001` in the exact run window with PID/path attribution, file/
+  task/service/startup/Run-key changes, optional screenshot, and a cleanup preview/apply.
+  `cleanup=False` leaves artifacts and returns `run_id`; manifests live under `<data dir>/runs`.
+- **`cleanup_preview` / `cleanup_apply`**: scoped artifact revert by `run_id` or
+  `tag`/`session` (uploaded files, temp dirs, added tasks/Run keys/firewall rules/services,
+  recorded processes). Preview is read-only; apply requires explicit `confirm=True`,
+  refuses protected system paths, and is idempotent (`changed=false` for absent items).
+- **`run_matrix`**: run one local file or inline PowerShell across aliases/tag with bounded
+  parallelism (`max_parallel`) and isolated per-host timeouts. Per-host results keyed by
+  alias (`passed`/`failed`/`timeout`/`error`, rc/stdout/stderr/duration/cleanup/upload),
+  summary counts, simple diff groups for rc/stdout/stderr, progress, and optional upload
+  cleanup.
+- **Output encoding hardening** (`ps.py`, `transports.py`): console decoding understands
+  cp866/cp1251/other code pages, BOM, strict UTF-8, scored fallback heuristics, stderr/CLIXML
+  cleanup, lazy remote OEM code-page detection, and safe handling of binary/non-text output.
+  `$OutputEncoding` is forced to UTF-8 in wrapped scripts.
+- **Resilient transfers**: `file_upload` gains deterministic gzip resume (`mtime=0`) and
+  `cleanup_partial`; `file_download` adds resumable chunked downloads (`<local_path>.part` +
+  `.part.json` identity, secure O_NOFOLLOW/0600 partial/meta handling, inode checks before
+  atomic replace), `resume`, `cleanup_partial`, `max_mb`/`force`, progress, throughput, and
+  explicit verification failures (`DownloadVerificationError`). `sync_folder(delta=True)`
+  compares remote size/mtime plus hashes same-size files, uploads only changed/new files,
+  and deletes stale remote files in mirror+delta mode; `verify` reports SHA-256 status.
+- **Defender/security lab bundle**: `defender_snapshot` (status/preferences/exclusions/
+  detections/threats/recent events), `defender_wait_events` (polling with dedup, time window
+  and threat/path/process filters), `defender_scan_file` (MpCmdRun single-file scan-and-wait
+  with fresh detections and scan-window events), and `defender_realtime(confirm=True)`
+  (disabling requires explicit confirmation and makes no call without it).
+- **Local audit log** (`audit.py`): per-call JSONL (`audit.log`, rotated by
+  `WINRDP_AUDIT_MAX_BYTES`/`WINRDP_AUDIT_BACKUPS`) with recursive secret redaction,
+  truncated arguments and a compact result summary; `audit_log_tail` tool and
+  `winrdp://audit/recent` resource.
+- **Token/output efficiency** (`compact.py`): large command streams spill full output to an
+  owner-only redacted file under `<data dir>/outputs/` and return a preview plus
+  `stdout_full_path`/`stderr_full_path`; server middleware compacts oversized text results
+  (`WINRDP_RESPONSE_MAX_CHARS`, default 60000) into a compact JSON envelope with
+  `full_output_path` and preview; `screenshot`/`record_screen` avoid large base64 by default
+  (native image block, else save locally and return the path) with `return_base64=True`
+  opt-in.
+
+### Security
+- **Downloads**: partial/meta files use exclusive 0600 creation, `O_NOFOLLOW`, regular-file
+  and inode/device checks, and atomic replace, preventing symlink/pre-existing-file attacks.
+- **Sessions**: Windows session staging directories are created only under the hardened
+  `REMOTE_SECURE` root (admin-only DACL, require_admin), with per-session DACLs and fresh
+  creation; POSIX dirs/files use `umask 077`/`mktemp`-style private permissions; worker
+  start directory is passed as a parameterized argument (no string interpolation).
+- **Experiment/cleanup**: artifact names and task paths are validated, paths canonicalized,
+  and protected system locations refused by cleanup.
+- **Proxy credentials** encrypted at rest and redacted; Basic fallback never used over plain
+  HTTP; `defender_scan_file`/`cleanup_apply`/`run_experiment`/`session_close` annotated
+  destructive where appropriate; `session_open`/`session_run` excluded from `CLOSED_WORLD`.
+- **Audit/spilled outputs** are key-aware redacted (including JSON payloads) before writing;
+  saved outputs are owner-only, per-file capped, and the outputs directory is pruned by
+  age/count/total bytes; `WINRDP_SAVE_FULL_OUTPUT=0` applies to text and binary spills alike.
+
+### Tests
+- New suites for encoding, session security, resilient transfers, Defender lab, output
+  compaction, plus expanded proxy/experiment/matrix/audit/session/feature tests; PowerShell
+  syntax parse check for new tool bodies.
+
 ## [0.2.1] — 2026-12-20
 
 Security patch after 0.2.0.
