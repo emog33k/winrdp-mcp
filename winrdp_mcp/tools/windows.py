@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+from datetime import datetime, timezone
 from typing import Optional
 
 from .. import ps
@@ -9,6 +11,11 @@ from ..progress import Context, Progress
 from . import _validate as V
 
 DEFENDER_EVENT_IDS = [1116, 1117, 5007]
+LAB_DEFENDER_EVENT_IDS = [1115, 1116, 1117, 1006, 2001, 5007]
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def defender_events_query(ctx, host, *, count: int = 50, since_hours: int = 0,
@@ -198,11 +205,27 @@ def register(mcp, ctx) -> None:
         return ctx.exec_json(body, host=host)
 
     @mcp.tool
-    def defender_realtime(enable: bool, host: Optional[str] = None) -> dict:
-        """Enable or disable Defender realtime protection. Runs elevated. (Tamper
-        Protection may block disabling; disable it in the UI first if needed.)"""
+    def defender_realtime(enable: bool, host: Optional[str] = None,
+                          confirm: bool = False) -> dict:
+        """Enable or disable Defender realtime protection. Runs elevated. Disabling is
+        destructive and requires explicit confirm=True; without it no change is made.
+        (Tamper Protection may block disabling; disable it in the UI first if needed.)"""
+        if not enable and not confirm:
+            return {
+                "ok": False,
+                "needs_confirmation": True,
+                "realtime_enabled": None,
+                "error": ("disabling Defender realtime protection requires explicit "
+                          "confirmation: pass confirm=True or WINRDP_CONFIRM_DESTRUCTIVE=1; "
+                          "protection was not changed"),
+            }
         val = "$false" if enable else "$true"  # DisableRealtimeMonitoring is inverted
-        body = f"Set-MpPreference -DisableRealtimeMonitoring {val};$result=@{{realtime_enabled=${str(enable).lower()}}}"
+        confirmed = "$true" if (not enable and confirm) else "$false"
+        body = (
+            f"Set-MpPreference -DisableRealtimeMonitoring {val};"
+            f"$result=@{{ok=$true;realtime_enabled=${str(enable).lower()};"
+            f"confirmed={confirmed}}}"
+        )
         return ctx.exec_json(body, host=host, elevated=True)
 
     @mcp.tool
@@ -388,10 +411,321 @@ def register(mcp, ctx) -> None:
         prog = Progress(mcp_ctx, 100)
         prog.report(10, f"running Defender {scan_type} (FullScan can take a long time)")
         body = f"Start-MpScan -ScanType {scan_type};$result=@{{started=$true;scan_type='{scan_type}'}}"
-        out = ctx.run_long_json(body, host=host, timeout=timeout,
+        out = ctx.run_long_json(body, host=host, elevated=True, timeout=timeout,
                                 progress=prog.heartbeat(f"Defender {scan_type}"))
         prog.report(100, f"Defender {scan_type} finished")
         return out
+
+    @mcp.tool
+    def defender_scan_file(path: str, host: Optional[str] = None,
+                           timeout: int = 600, include_events: bool = True,
+                           include_raw_output: bool = False,
+                           mcp_ctx: Context | None = None) -> dict:
+        """Single-file Defender custom scan-and-wait (MpCmdRun -Scan -ScanType 3 -File),
+        elevated and bounded by timeout. Returns scan rc/output, fresh threat detections
+        (including quarantine resources/action), Defender events in the exact scan window
+        (matching the file path flagged separately), and clean/threats_found flags. By
+        default remediation is allowed (Defender may quarantine/delete the file)."""
+        if not isinstance(path, str) or not path.strip():
+            return {"ok": False, "error": "path is required"}
+        if not (1 <= int(timeout) <= 3600):
+            return {"ok": False, "error": "timeout must be between 1 and 3600 seconds"}
+        started_at = _now_iso()
+        prog = Progress(mcp_ctx, 100)
+        prog.report(10, f"scanning {path} with Defender")
+        body = (
+            "$ErrorActionPreference='Stop';"
+            f"$p={ps.ps_string(path)};"
+            "if(-not(Test-Path -LiteralPath $p)){throw ('path not found: '+$p)};"
+            "$t0=(Get-Date).AddSeconds(-2);"
+            "$mp=@((Join-Path $env:ProgramFiles 'Windows Defender\\MpCmdRun.exe'),"
+            "(Get-ChildItem \"$env:ProgramData\\Microsoft\\Windows Defender\\Platform\\*\\"
+            "MpCmdRun.exe\" -ErrorAction SilentlyContinue|Sort-Object FullName -Descending|"
+            "Select-Object -First 1 -ExpandProperty FullName))|"
+            "Where-Object{$_ -and (Test-Path -LiteralPath $_)}|Select-Object -First 1;"
+            "if(-not $mp){throw 'MpCmdRun.exe not found'};"
+            "$out=& $mp -Scan -ScanType 3 -File $p 2>&1|Out-String;$rc=$LASTEXITCODE;"
+            "$names=@{};Get-MpThreat -ErrorAction SilentlyContinue|"
+            "ForEach-Object{$names[[int64]$_.ThreatID]=$_.ThreatName};"
+            "$dets=@(Get-MpThreatDetection -ErrorAction SilentlyContinue|"
+            "Where-Object{$_.InitialDetectionTime -and $_.InitialDetectionTime -ge $t0}|"
+            "Sort-Object InitialDetectionTime -Descending|Select-Object -First 20|"
+            "ForEach-Object{@{"
+            "threat_id=[int64]$_.ThreatID;"
+            "threat_name=if($names.ContainsKey([int64]$_.ThreatID)){"
+            "$names[[int64]$_.ThreatID]}else{$null};"
+            "detection_id=[string]$_.DetectionID;"
+            "initial_time=if($_.InitialDetectionTime){$_.InitialDetectionTime.ToString('o')}"
+            "else{$null};resources=@($_.Resources);"
+            "action=if($_.ActionSuccess){'success'}else{'failed'}}});"
+            "$result=@{rc=$rc;output=$out;detections=$dets}"
+        )
+        try:
+            data = ctx.run_long_json(body, host=host, elevated=True, timeout=timeout,
+                                     progress=prog.heartbeat(f"Defender scan of {path}"))
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": f"scan failed: {type(e).__name__}: {e}",
+                    "path": path, "window": {"start": started_at, "end": _now_iso()}}
+        finished_at = _now_iso()
+        if not isinstance(data, dict):
+            data = {"raw": data}
+        rc = data.get("rc")
+        out_text = str(data.get("output") or "")
+        if include_raw_output:
+            output_capped = out_text
+            output_trunc = False
+        else:
+            output_capped, output_trunc, _ = ps.cap_output(out_text, 4000)
+        path_l = str(path).lower()
+        base_l = path_l.replace("/", "\\").rsplit("\\", 1)[-1]
+
+        def _refs_path(resources: object) -> bool:
+            for r in (resources or []):
+                rl = str(r).lower()
+                if path_l in rl or (base_l and base_l in rl):
+                    return True
+            return False
+
+        raw_dets = data.get("detections") if isinstance(data.get("detections"), list) else []
+        detections = [d for d in raw_dets if isinstance(d, dict)][:20]
+        matching_dets = [d for d in detections if _refs_path(d.get("resources"))]
+
+        events_section: dict = {"window": {"start": started_at, "end": finished_at}}
+        matching_events: list = []
+        if include_events:
+            ev = defender_events_query(
+                ctx, host, count=100, event_ids=LAB_DEFENDER_EVENT_IDS,
+                oldest_first=True, start_time=started_at, end_time=finished_at)
+            if isinstance(ev, list) and ev and isinstance(ev[0], dict) \
+                    and ev[0].get("error") and "event_id" not in ev[0]:
+                events_section["error"] = ev[0]["error"]
+            else:
+                items = [e for e in (ev if isinstance(ev, list) else []) if isinstance(e, dict)][:100]
+                matching_events = [
+                    e for e in items
+                    if path_l in str(e.get("path") or "").lower()
+                    or (base_l and base_l in str(e.get("path") or "").lower())
+                    or (base_l and base_l in str(e.get("process") or "").lower())
+                ]
+                events_section.update({"items": items, "count": len(items),
+                                       "matching": matching_events,
+                                       "matching_count": len(matching_events)})
+        flagged = bool(matching_dets) or rc == 2 or any(
+            int(e.get("event_id") or 0) in (1115, 1116, 1117) for e in matching_events)
+        prog.report(100, "Defender scan complete")
+        return {
+            "ok": bool(rc in (0, 2) or flagged),
+            "path": path,
+            "window": {"start": started_at, "end": finished_at},
+            "scan": {"rc": rc, "clean": (rc == 0 and not flagged),
+                     "threats_found": flagged, "output": output_capped,
+                     "output_truncated": output_trunc},
+            "detections": detections,
+            "matching_detections": matching_dets,
+            "events": events_section if include_events else None,
+        }
+
+    @mcp.tool
+    def defender_snapshot(host: Optional[str] = None, include_events: bool = True,
+                          event_count: int = 20, since_hours: int = 24,
+                          event_ids: Optional[list[int]] = None) -> dict:
+        """Convenience Defender security-lab snapshot: protection status (RTP, tamper,
+        signatures, last scans), realtime-preference flags (including whether disabling
+        is requested), exclusions (paths/extensions/processes/ips), active threats and
+        recent quarantine detections, plus recent Defender operational events (window
+        since_hours / event_ids). Compact structured dict; read-only."""
+        if not (1 <= int(event_count) <= 1000):
+            return {"ok": False, "error": "event_count must be between 1 and 1000"}
+        if not (0 <= int(since_hours) <= 24 * 365):
+            return {"ok": False, "error": "since_hours must be between 0 and 8760"}
+        body = (
+            "$ErrorActionPreference='Continue';"
+            "$s=Get-MpComputerStatus -ErrorAction SilentlyContinue;"
+            "$p=Get-MpPreference -ErrorAction SilentlyContinue;"
+            "$status=if($s){@{available=$true;"
+            "realtime_enabled=$s.RealTimeProtectionEnabled;"
+            "antivirus_enabled=$s.AntivirusEnabled;"
+            "antispyware_enabled=$s.AntiSpywareEnabled;"
+            "behavior_monitor=$s.BehaviorMonitorEnabled;"
+            "ioav_protection=$s.IoavProtectionEnabled;"
+            "tamper_protected=$s.IsTamperProtected;"
+            "service_running=$s.IsServiceRunning;"
+            "signature_version=$s.AntivirusSignatureVersion;"
+            "signature_age_days=$s.AntivirusSignatureAge;"
+            "last_quick_scan=[string]$s.QuickScanEndTime;"
+            "last_full_scan=[string]$s.FullScanEndTime}}else{@{available=$false}};"
+            "$rtp=if($p){@{available=$true;"
+            "disable_realtime_monitoring=[bool]$p.DisableRealtimeMonitoring;"
+            "disable_behavior_monitoring=[bool]$p.DisableBehaviorMonitoring;"
+            "disable_ioav_protection=[bool]$p.DisableIOAVProtection;"
+            "disable_script_scanning=[bool]$p.DisableScriptScanning;"
+            "enabled=(-not [bool]$p.DisableRealtimeMonitoring);"
+            "map_reporting=[int]$p.MAPSReporting;"
+            "pua_protection=[int]$p.PUAProtection}}else{@{available=$false}};"
+            "$exc=if($p){@{paths=@($p.ExclusionPath);"
+            "extensions=@($p.ExclusionExtension);processes=@($p.ExclusionProcess);"
+            "ips=@($p.ExclusionIpAddress)}}else{@{paths=@();extensions=@();"
+            "processes=@();ips=@()}};"
+            "$names=@{};Get-MpThreat -ErrorAction SilentlyContinue|"
+            "ForEach-Object{$names[[int64]$_.ThreatID]=$_.ThreatName};"
+            "$dets=@(Get-MpThreatDetection -ErrorAction SilentlyContinue|"
+            "Sort-Object InitialDetectionTime -Descending|Select-Object -First 20|"
+            "ForEach-Object{@{threat_id=[int64]$_.ThreatID;"
+            "threat_name=if($names.ContainsKey([int64]$_.ThreatID)){"
+            "$names[[int64]$_.ThreatID]}else{$null};"
+            "detection_id=[string]$_.DetectionID;"
+            "initial_time=if($_.InitialDetectionTime){$_.InitialDetectionTime.ToString('o')}"
+            "else{$null};resources=@($_.Resources);"
+            "action=if($_.ActionSuccess){'success'}else{'failed'}}});"
+            "$threats=@(Get-MpThreat -ErrorAction SilentlyContinue|"
+            "ForEach-Object{@{threat_id=[int64]$_.ThreatID;threat_name=$_.ThreatName;"
+            "is_active=[bool]$_.IsActive;resources=@($_.Resources);"
+            "severity=[int]$_.SeverityID;"
+            "detected=if($_.DetectionTime){$_.DetectionTime.ToString('o')}"
+            "else{$null}}});"
+            "$result=@{status=$status;realtime=$rtp;exclusions=$exc;"
+            "detections=$dets;threats=$threats;"
+            "detection_count=@($dets).Count;threat_count=@($threats).Count}"
+        )
+        try:
+            data = ctx.exec_json(body, host=host, elevated=True, timeout=180)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": f"Defender snapshot failed: {type(e).__name__}: {e}"}
+        if not isinstance(data, dict):
+            data = {"raw": data}
+        out: dict = {
+            "ok": True,
+            "status": data.get("status") or {"available": False},
+            "realtime": data.get("realtime") or {"available": False},
+            "exclusions": data.get("exclusions") or {
+                "paths": [], "extensions": [], "processes": [], "ips": []},
+            "detections": data.get("detections") or [],
+            "threats": data.get("threats") or [],
+            "detection_count": int(data.get("detection_count") or 0),
+            "threat_count": int(data.get("threat_count") or 0),
+        }
+        if include_events:
+            ev = defender_events_query(
+                ctx, host, count=event_count, since_hours=since_hours, event_ids=event_ids)
+            if isinstance(ev, list) and ev and isinstance(ev[0], dict) \
+                    and ev[0].get("error") and "event_id" not in ev[0]:
+                out["events"] = []
+                out["events_error"] = ev[0]["error"]
+            else:
+                items = [e for e in (ev if isinstance(ev, list) else []) if isinstance(e, dict)]
+                out["events"] = items[:int(event_count)]
+                out["event_count"] = len(out["events"])
+                out["event_window"] = {"since_hours": int(since_hours),
+                                       "event_ids": event_ids or DEFENDER_EVENT_IDS}
+        return out
+
+    @mcp.tool
+    def defender_wait_events(timeout: int = 120, poll_interval: float = 2.0,
+                             count: int = 200, event_ids: Optional[list[int]] = None,
+                             since_time: str = "", include_existing: bool = False,
+                             threat_name: str = "", path: str = "", process: str = "",
+                             host: Optional[str] = None,
+                             mcp_ctx: Context | None = None) -> dict:
+        """Wait for matching Defender operational events. New events are collected from
+        since_time (ISO-8601; pass run_experiment window.start to correlate with an
+        experiment) or from now by default; include_existing=True with no since_time looks
+        back 24h. Optional case-insensitive substring filters threat_name/path/process
+        narrow matches (e.g. process from run_experiment's process list). Polls up to
+        timeout seconds; returns found/timed_out, elapsed, window, event_ids, filters and
+        matched events. Read-only."""
+        if not (1 <= int(timeout) <= 3600):
+            return {"ok": False, "found": False,
+                    "error": "timeout must be between 1 and 3600 seconds"}
+        try:
+            pi = float(poll_interval)
+        except (TypeError, ValueError):
+            return {"ok": False, "found": False, "error": "poll_interval must be a number"}
+        if not (0.2 <= pi <= 60.0):
+            return {"ok": False, "found": False,
+                    "error": "poll_interval must be between 0.2 and 60 seconds"}
+        if not (1 <= int(count) <= 1000):
+            return {"ok": False, "found": False,
+                    "error": "count must be between 1 and 1000"}
+        window_start = (since_time or "").strip()
+        if not window_start and not include_existing:
+            window_start = _now_iso()
+        since_hours = 24 if (include_existing and not window_start) else 0
+        filters = {"threat_name": threat_name or "", "path": path or "",
+                   "process": process or ""}
+        tname, tpath, tproc = (str(threat_name or "").lower(), str(path or "").lower(),
+                               str(process or "").lower())
+        started = time.monotonic()
+        deadline = started + float(timeout)
+        prog = Progress(mcp_ctx, 100)
+        seen: set = set()
+        matches: list = []
+        polls = 0
+        window_end = window_start
+
+        def _keep(e: dict) -> bool:
+            if tname and tname not in str(e.get("name") or "").lower():
+                return False
+            if tpath and tpath not in str(e.get("path") or "").lower():
+                return False
+            if tproc and tproc not in str(e.get("process") or "").lower():
+                return False
+            return True
+
+        def _key(e: dict) -> tuple:
+            return (str(e.get("time") or ""), e.get("event_id"),
+                    str(e.get("threat_id") or ""), str(e.get("path") or ""),
+                    str(e.get("process") or ""))
+
+        while True:
+            polls += 1
+            now = _now_iso()
+            if window_start:
+                ev = defender_events_query(
+                    ctx, host, count=count, event_ids=event_ids, oldest_first=True,
+                    start_time=window_start, end_time=now)
+            else:
+                ev = defender_events_query(
+                    ctx, host, count=count, event_ids=event_ids, oldest_first=True,
+                    since_hours=since_hours)
+            if isinstance(ev, list) and ev and isinstance(ev[0], dict) \
+                    and ev[0].get("error") and "event_id" not in ev[0]:
+                return {"ok": False, "found": False, "error": ev[0]["error"],
+                        "window": {"start": window_start, "end": now},
+                        "elapsed_s": round(time.monotonic() - started, 2),
+                        "polls": polls, "filters": filters}
+            for e in (ev if isinstance(ev, list) else []):
+                if not isinstance(e, dict):
+                    continue
+                k = _key(e)
+                if k in seen or not _keep(e):
+                    continue
+                seen.add(k)
+                matches.append(e)
+            if matches:
+                elapsed = time.monotonic() - started
+                prog.report(100, f"matched {len(matches)} Defender event(s)")
+                return {
+                    "ok": True, "found": True, "timed_out": False,
+                    "elapsed_s": round(elapsed, 2), "polls": polls,
+                    "window": {"start": window_start, "end": now},
+                    "event_ids": event_ids or DEFENDER_EVENT_IDS,
+                    "filters": filters, "events": matches[:int(count)],
+                    "count": len(matches),
+                }
+            elast = time.monotonic() - started
+            window_end = now
+            if time.monotonic() >= deadline:
+                break
+            prog.report(min(95.0, elast / max(float(timeout), 1.0) * 95.0),
+                         f"waiting for Defender events ({elast:.0f}/{int(timeout)}s)")
+            time.sleep(min(pi, max(0.0, deadline - time.monotonic())))
+        return {
+            "ok": True, "found": False, "timed_out": True,
+            "elapsed_s": round(time.monotonic() - started, 2), "polls": polls,
+            "window": {"start": window_start, "end": window_end},
+            "event_ids": event_ids or DEFENDER_EVENT_IDS,
+            "filters": filters, "events": [], "count": 0,
+        }
 
     # ------------------------------------------------------------------ environment
     @mcp.tool

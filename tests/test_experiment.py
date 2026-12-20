@@ -283,6 +283,9 @@ def test_run_experiment_full_report_and_cleanup(patched_run, tmp_path):
     assert calls["defender_kw"]["event_ids"] == experiment.EXPERIMENT_DEFENDER_IDS
     assert calls["defender_kw"]["start_time"] < calls["defender_kw"]["end_time"]
     assert report["defender"]["events"][0]["event_id"] == 1116
+    assert report["defender"]["events"][0]["attribution"]["pids"] == [111]
+    assert report["defender"]["attributed_count"] == 1
+    assert report["defender"]["tracked_pids"] == [111, 222]
     # changes include task/firewall/service/registry additions
     assert report["changes"]["tasks"]["added"][0]["name"] == "NewTask"
     assert report["changes"]["registry"]["added"][0]["name"] == "Evil"

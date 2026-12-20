@@ -556,6 +556,43 @@ def _report_processes(procs: list) -> tuple[list[dict], bool]:
     return _cap_list(rows, 200)
 
 
+def _attribute_defender_events(events: list, procs_raw: list,
+                               remote_path: str = "") -> tuple[list, int]:
+    """Annotate Defender events whose process name/path matches the tracked test process
+    tree (by image basename -> tracked PIDs) or whose path falls under the uploaded target."""
+    name_pids: dict = {}
+    for p in procs_raw or []:
+        if not isinstance(p, dict):
+            continue
+        nm = str(p.get("name") or "").replace("/", "\\").rsplit("\\", 1)[-1].lower()
+        if not nm:
+            continue
+        try:
+            pid = int(p["pid"]) if p.get("pid") is not None else None
+        except (TypeError, ValueError):
+            pid = None
+        if pid is not None:
+            name_pids.setdefault(nm, set()).add(pid)
+    target = str(remote_path or "").lower()
+    attributed = 0
+    out = []
+    for e in events or []:
+        if not isinstance(e, dict):
+            out.append(e)
+            continue
+        e = dict(e)
+        proc = str(e.get("process") or "").replace("/", "\\")
+        base = proc.rsplit("\\", 1)[-1].lower()
+        pids = sorted(name_pids.get(base, set())) if base else []
+        ev_path = str(e.get("path") or "")
+        path_match = bool(target and target in ev_path.lower())
+        if pids or path_match:
+            e["attribution"] = {"pids": pids, "remote_path_match": path_match}
+            attributed += 1
+        out.append(e)
+    return out, attributed
+
+
 def register(mcp, ctx) -> None:
     @mcp.tool
     def run_experiment(
@@ -765,12 +802,15 @@ def register(mcp, ctx) -> None:
                                 "window": {"start": started_at, "end": finished_at},
                                 "error": dev_events[0]["error"], "events": []}
         else:
-            ev_capped, ev_trunc = _cap_list(dev_events if isinstance(dev_events, list) else [],
-                                            200)
+            ev_attributed, ev_attributed_count = _attribute_defender_events(
+                dev_events if isinstance(dev_events, list) else [], procs_raw, remote_path)
+            ev_capped, ev_trunc = _cap_list(ev_attributed, 200)
             defender_section = {"event_ids": EXPERIMENT_DEFENDER_IDS,
                                 "window": {"start": started_at, "end": finished_at},
                                 "events": ev_capped, "count": len(ev_capped),
-                                "truncated": ev_trunc}
+                                "truncated": ev_trunc,
+                                "attributed_count": ev_attributed_count,
+                                "tracked_pids": sorted(tracked_pids)}
 
         # ---- optional screenshot -------------------------------------------------
         screenshot_section: Optional[dict] = None
