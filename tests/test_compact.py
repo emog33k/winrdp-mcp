@@ -239,6 +239,58 @@ def test_record_screen_base64_is_opt_in_when_image_block_unavailable(tmp_path, m
     assert base64.b64decode(r2["gif_base64"]) == raw
 
 
+def test_spill_redacts_json_keys_and_quoted_log_patterns(tmp_path, monkeypatch):
+    monkeypatch.setenv("WINRDP_HOME", str(tmp_path))
+    payload = json.dumps({
+        "user": "alice",
+        "password": "JSONSECRET",
+        "nested": {"token": "TOK123"},
+        "note": "Authorization: Bearer ABCDEF",
+    })
+    red = log.redact(payload)
+    assert "JSONSECRET" not in red and "TOK123" not in red
+    assert '"password": "***"' in red
+    preview, cut, _, path = compact.spill_text(payload, 30, tool="run_powershell")
+    assert cut is True and path
+    assert "JSONSECRET" not in preview
+    saved = open(path, encoding="utf-8").read()
+    assert "JSONSECRET" not in saved and "TOK123" not in saved and "ABCDEF" not in saved
+    parsed = json.loads(saved)
+    assert parsed["password"] == "***" and parsed["nested"]["token"] == "***"
+    assert parsed["user"] == "alice"
+
+
+def test_binary_output_respects_opt_out(tmp_path, monkeypatch):
+    monkeypatch.setenv("WINRDP_HOME", str(tmp_path))
+    monkeypatch.setenv("WINRDP_SAVE_FULL_OUTPUT", "0")
+    res = compact.save_binary_output("screenshot", b"abc", suffix="png")
+    assert res["saved"] is False and res["path"] == ""
+    assert not (tmp_path / "outputs").exists() or not list((tmp_path / "outputs").iterdir())
+
+
+def test_spill_is_bounded_on_disk_and_pruned(tmp_path, monkeypatch):
+    monkeypatch.setenv("WINRDP_HOME", str(tmp_path / "bounded"))
+    monkeypatch.setenv("WINRDP_OUTPUTS_MAX_FILE_BYTES", "200")
+    monkeypatch.setenv("WINRDP_OUTPUTS_MAX_TOTAL_BYTES", "1000")
+    monkeypatch.setenv("WINRDP_OUTPUTS_MAX_FILES", "10")
+    saved = compact.save_full_output("run_powershell.stdout", "x" * 5000)
+    assert saved["saved"] is True and saved["disk_truncated"] is True
+    assert os.path.getsize(saved["path"]) <= 200
+    body = open(saved["path"], encoding="utf-8").read()
+    assert "saved copy truncated on disk" in body
+
+    monkeypatch.setenv("WINRDP_HOME", str(tmp_path / "prune"))
+    monkeypatch.setenv("WINRDP_OUTPUTS_MAX_FILE_BYTES", "200")
+    monkeypatch.setenv("WINRDP_OUTPUTS_MAX_TOTAL_BYTES", "300")
+    monkeypatch.setenv("WINRDP_OUTPUTS_MAX_FILES", "10")
+    paths = [compact.save_full_output(f"t{i}", "y" * 190)["path"] for i in range(4)]
+    out_dir = tmp_path / "prune" / "outputs"
+    remaining = os.listdir(out_dir)
+    assert len(remaining) == 1
+    assert os.path.basename(paths[-1]) in remaining
+    assert sum(os.path.getsize(out_dir / n) for n in remaining) <= 300
+
+
 def test_cap_output_legacy_still_works():
     out, cut, nbytes = ps.cap_output("abcdef", 3)
     assert cut is True and nbytes == 6 and out.startswith("abc") and "truncated" in out

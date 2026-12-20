@@ -14,9 +14,13 @@ Two layers work together:
   normal-sized responses. Binary ``ImageContent`` blocks are left untouched.
 
 Environment:
-  WINRDP_RESPONSE_MAX_CHARS      max inline text result chars (default 60000; 0 disables)
-  WINRDP_COMPACT_PREVIEW_CHARS   preview chars kept in the compact envelope (default 4000)
-  WINRDP_SAVE_FULL_OUTPUT        0 disables writing spilled full outputs (default 1)
+  WINRDP_RESPONSE_MAX_CHARS       max inline text result chars (default 60000; 0 disables)
+  WINRDP_COMPACT_PREVIEW_CHARS    preview chars kept in the compact envelope (default 4000)
+  WINRDP_SAVE_FULL_OUTPUT         0 disables writing spilled full/binary outputs (default 1)
+  WINRDP_OUTPUTS_MAX_FILE_BYTES   per-file spill cap in bytes (default 10485760)
+  WINRDP_OUTPUTS_MAX_TOTAL_BYTES  total outputs dir budget in bytes (default 52428800)
+  WINRDP_OUTPUTS_MAX_FILES        max files kept in outputs dir (default 200)
+  WINRDP_OUTPUTS_MAX_AGE_DAYS     prune spilled files older than N days (default 7; 0 disables)
 """
 from __future__ import annotations
 
@@ -29,12 +33,145 @@ from . import config, log
 
 DEFAULT_RESPONSE_MAX_CHARS = 60_000
 DEFAULT_PREVIEW_CHARS = 4_000
+_DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024
+_DEFAULT_MAX_TOTAL_BYTES = 50 * 1024 * 1024
+_DEFAULT_MAX_FILES = 200
+_DEFAULT_MAX_AGE_DAYS = 7
 
 _SAFE_TOOL = re.compile(r"[^A-Za-z0-9_.-]+")
+_SENSITIVE_KEY_PARTS = (
+    "password", "passwd", "secret", "token", "authorization", "cookie",
+    "credential", "private_key", "api_key", "apikey", "access_key", "auth_key",
+)
 
 
 def save_full_output_enabled() -> bool:
     return config.env_bool("WINRDP_SAVE_FULL_OUTPUT", True)
+
+
+def _max_file_bytes() -> int:
+    return max(0, config.env_int("WINRDP_OUTPUTS_MAX_FILE_BYTES", _DEFAULT_MAX_FILE_BYTES))
+
+
+def _max_total_bytes() -> int:
+    return max(0, config.env_int("WINRDP_OUTPUTS_MAX_TOTAL_BYTES", _DEFAULT_MAX_TOTAL_BYTES))
+
+
+def _max_files() -> int:
+    return max(0, config.env_int("WINRDP_OUTPUTS_MAX_FILES", _DEFAULT_MAX_FILES))
+
+
+def _max_age_days() -> int:
+    return max(0, config.env_int("WINRDP_OUTPUTS_MAX_AGE_DAYS", _DEFAULT_MAX_AGE_DAYS))
+
+
+def _sensitive_key(key) -> bool:
+    low = str(key or "").lower().replace("-", "_")
+    if low in ("key", "pwd", "pass"):
+        return True
+    return any(tok in low for tok in _SENSITIVE_KEY_PARTS)
+
+
+def _redact_json(obj):
+    """Recursively redact sensitive keys and string secrets in a parsed JSON payload."""
+    changed = False
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if _sensitive_key(k) and v not in (None, ""):
+                out[k] = "***"
+                changed = True
+            else:
+                nv, ch = _redact_json(v)
+                out[k] = nv
+                changed = changed or ch
+        return out, changed
+    if isinstance(obj, list):
+        items = []
+        for v in obj:
+            nv, ch = _redact_json(v)
+            items.append(nv)
+            changed = changed or ch
+        return items, changed
+    if isinstance(obj, str):
+        scrubbed = log.redact(obj)
+        return (scrubbed, True) if scrubbed != obj else (obj, False)
+    return obj, False
+
+
+def redact_output_text(text: str) -> str:
+    """Key-aware redaction for spilled/previewed output (JSON payloads and free text)."""
+    raw = text if isinstance(text, str) else str(text)
+    stripped = raw.lstrip()
+    if stripped[:1] in ("{", "["):
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            parsed = None
+            parsed_ok = False
+        else:
+            parsed_ok = True
+        if parsed_ok:
+            cleaned, changed = _redact_json(parsed)
+            if not changed:
+                return raw
+            try:
+                return json.dumps(cleaned, ensure_ascii=False)
+            except (TypeError, ValueError):
+                pass
+    return log.redact(raw)
+
+
+def _prune_outputs(keep: str = "") -> None:
+    """Enforce outputs-dir retention: age, file count, and total bytes (best-effort)."""
+    try:
+        directory = outputs_dir()
+        entries = []
+        with os.scandir(directory) as it:
+            for e in it:
+                try:
+                    if e.is_symlink() or not e.is_file(follow_symlinks=False):
+                        continue
+                    st = e.stat(follow_symlinks=False)
+                    entries.append([st.st_mtime, e.path, st.st_size])
+                except OSError:
+                    continue
+        entries.sort(key=lambda x: x[0])
+        keep_abs = os.path.abspath(keep) if keep else ""
+        now = time.time()
+        max_age = _max_age_days()
+        max_files = _max_files()
+        max_total = _max_total_bytes()
+        keep_abs = os.path.abspath(keep) if keep else ""
+        survivors = []
+        for item in entries:
+            mtime, path, size = item
+            if (max_age and now - mtime > max_age * 86400
+                    and os.path.abspath(path) != keep_abs):
+                try:
+                    os.remove(path)
+                    continue
+                except OSError:
+                    pass
+            survivors.append(item)
+        total = sum(x[2] for x in survivors)
+        while survivors and (
+                (max_files and len(survivors) > max_files)
+                or (max_total and total > max_total)):
+            target = next(
+                (i for i, x in enumerate(survivors)
+                 if os.path.abspath(x[1]) != keep_abs),
+                None)
+            if target is None:
+                break
+            _, path, size = survivors.pop(target)
+            try:
+                os.remove(path)
+                total -= size
+            except OSError:
+                pass
+    except OSError:
+        return
 
 
 def response_limit() -> int:
@@ -83,6 +220,7 @@ def _write_private(tool: str, data: bytes, suffix: str) -> str:
                 os.close(fd)
             except OSError:
                 pass
+    _prune_outputs(keep=str(path))
     return str(path)
 
 
@@ -93,20 +231,37 @@ def save_full_output(tool: str, text: str, *, suffix: str = "txt",
     if not save_full_output_enabled():
         return {"path": "", "bytes": 0, "chars": len(raw), "redacted": False,
                 "saved": False, "error": "disabled by WINRDP_SAVE_FULL_OUTPUT"}
-    body = log.redact(raw) if redact else raw
+    body = redact_output_text(raw) if redact else raw
     data = body.encode("utf-8", "replace")
+    disk_truncated = False
+    cap = _max_file_bytes()
+    if cap and len(data) > cap:
+        marker = (f"\n... [saved copy truncated on disk: {len(data)} bytes total; "
+                  f"limit {cap} bytes]").encode("utf-8")
+        cut = max(0, cap - len(marker))
+        data = data[:cut].decode("utf-8", "ignore").encode("utf-8") + marker
+        disk_truncated = True
     try:
         path = _write_private(tool, data, suffix)
         return {"path": path, "bytes": len(data), "chars": len(body),
-                "redacted": bool(redact), "saved": True, "error": None}
+                "redacted": bool(redact), "saved": True,
+                "disk_truncated": disk_truncated, "error": None}
     except OSError as e:
         log.get("compact").debug("save_full_output failed: %s", e)
         return {"path": "", "bytes": len(data), "chars": len(body),
-                "redacted": bool(redact), "saved": False, "error": str(e)}
+                "redacted": bool(redact), "saved": False,
+                "disk_truncated": disk_truncated, "error": str(e)}
 
 
 def save_binary_output(tool: str, data: bytes, suffix: str = "bin") -> dict:
     """Write binary output (screenshot/GIF) to a private file; never raises."""
+    if not save_full_output_enabled():
+        return {"path": "", "bytes": len(data), "saved": False,
+                "error": "disabled by WINRDP_SAVE_FULL_OUTPUT"}
+    cap = _max_file_bytes()
+    if cap and len(data) > cap:
+        return {"path": "", "bytes": len(data), "saved": False,
+                "error": f"output exceeds max spilled file size ({cap} bytes)"}
     try:
         path = _write_private(tool, data, suffix)
         return {"path": path, "bytes": len(data), "saved": True, "error": None}
@@ -140,9 +295,12 @@ def spill_text(text: str, limit: int, *, tool: str, stream: str = "output",
         return raw, False, nbytes, ""
     saved = save_full_output(f"{tool}.{stream}", raw, suffix=suffix)
     path = saved.get("path") or ""
-    preview = raw[:limit] + _note(len(raw) - limit, nbytes, path, full=True)
+    safe = redact_output_text(raw)
+    preview = safe[:limit] + _note(len(raw) - limit, nbytes, path, full=True)
     if not path and saved.get("error"):
         preview += f" (save failed: {saved['error']})"
+    elif saved.get("disk_truncated"):
+        preview += f" (saved copy truncated at {saved.get('bytes')} bytes)"
     return preview, True, nbytes, path
 
 
@@ -158,7 +316,10 @@ def compact_payload(tool: str, text: str, limit: int = 0,
         preview_n = limit
     saved = save_full_output(tool, raw, suffix="txt")
     saved_ok = bool(saved.get("path"))
-    preview = raw[:preview_n]
+    safe = redact_output_text(raw)
+    preview = safe[:preview_n]
+    disk_note = (f" saved copy was truncated on disk at {saved.get('bytes')} bytes;"
+                 if saved.get("disk_truncated") else "")
     meta = {
         "_compact": True,
         "tool": tool,
@@ -170,10 +331,11 @@ def compact_payload(tool: str, text: str, limit: int = 0,
         "full_output_path": saved.get("path") or "",
         "full_output_bytes": int(saved.get("bytes") or 0),
         "full_output_redacted": bool(saved.get("redacted")),
+        "full_output_truncated": bool(saved.get("disk_truncated")),
         "full_output_saved": saved_ok,
         "note": (f"output exceeded {int(limit)} chars and was compacted; full output saved "
                  f"locally at {saved.get('path')} (read it directly or rerun with narrower "
-                 "filters/limits)."
+                 f"filters/limits).{disk_note}"
                  if saved_ok else
                  f"output exceeded {int(limit)} chars and was compacted; full output could "
                  "not be saved, rerun with narrower filters/limits."),

@@ -25,6 +25,13 @@ _REDACT_PATTERNS = [
     re.compile(r"((?:password|passwd|pwd)\s*[=:]\s*['\"]?)[^\s'\";&]+", re.IGNORECASE),
     re.compile(r"((?:access_token|refresh_token|api[_-]?key|apikey|token)\s*[=:]\s*['\"]?)"
                r"[^\s'\";&]+", re.IGNORECASE),
+    # JSON-style quoted keys/values: "password": "value" / 'token': 'value'
+    re.compile(r'((?:["\']?(?:password|passwd|pwd|secret|client_secret|access_token|'
+               r'refresh_token|api[_-]?key|apikey|private_key|token)["\']?\s*[=:]\s*)")(?:'
+               r'\\.|[^"\\])*(")', re.IGNORECASE),
+    re.compile(r"((?:[\"']?(?:password|passwd|pwd|secret|client_secret|access_token|"
+               r"refresh_token|api[_-]?key|apikey|private_key|token)['\"]?\s*[=:]\s*)')(?:"
+               r"\\.|[^'\\])*(')", re.IGNORECASE),
     re.compile(r"((?:Proxy-)?Authorization\s*:\s*(?:Bearer|Basic)\s+)\S+", re.IGNORECASE),
     re.compile(r"(Bearer\s+)\S+", re.IGNORECASE),
     re.compile(r"(ConvertTo-SecureString\s+')[^']*(')", re.IGNORECASE),
