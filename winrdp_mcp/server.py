@@ -261,6 +261,65 @@ def _install_metrics_middleware(mcp: FastMCP) -> None:
     _log.info("token metrics enabled (%s)", token_audit.metrics_path())
 
 
+def _install_compact_middleware(mcp: FastMCP) -> None:
+    """Automatic token/output compaction for oversized text tool results.
+
+    Any text result larger than WINRDP_RESPONSE_MAX_CHARS (default 60,000; 0 disables) is
+    replaced by a compact JSON envelope with a preview and full_output_path (full text
+    spilled to the private local outputs dir). Normal-sized responses are untouched, so
+    default schemas do not change; native image blocks are left intact.
+    """
+    from . import compact
+
+    if compact.response_limit() <= 0:
+        return
+    try:
+        from fastmcp.server.middleware import Middleware
+        from fastmcp.tools.tool import ToolResult
+        from mcp.types import TextContent
+    except Exception:  # pragma: no cover
+        _log.warning("compact-output middleware unavailable: this FastMCP lacks middleware")
+        return
+
+    class CompactOutput(Middleware):
+        async def on_call_tool(self, context, call_next):
+            result = await call_next(context)
+            limit = compact.response_limit()
+            if limit <= 0:
+                return result
+            content = getattr(result, "content", None)
+            if not content:
+                return result
+            text_parts: list[str] = []
+            for item in content:
+                if getattr(item, "type", None) == "text" or hasattr(item, "text"):
+                    text_parts.append(str(getattr(item, "text", "")))
+                else:
+                    # Preserve mixed/image content untouched; binary blocks are already
+                    # explicit results (e.g. screenshot image blocks).
+                    return result
+            if not text_parts:
+                return result
+            combined = "\n".join(text_parts)
+            if len(combined) <= limit:
+                return result
+            tool_name = getattr(context.message, "name", "")
+            new_text, meta = compact.compact_payload(tool_name, combined, limit)
+            try:
+                compacted = ToolResult(
+                    content=[TextContent(type="text", text=new_text)],
+                    structured_content=meta,
+                    is_error=bool(getattr(result, "is_error", False)),
+                )
+                return compacted
+            except Exception as e:  # noqa: BLE001 — never fail a tool call over compaction
+                _log.debug("compact middleware failed to rebuild result: %s", e)
+                return result
+
+    mcp.add_middleware(CompactOutput())
+    _log.info("automatic output compaction enabled (limit=%d chars)", compact.response_limit())
+
+
 def _install_confirm_middleware(mcp: FastMCP, destructive: set[str]) -> None:
     """Opt-in server-side confirmation for destructive tools (MCP 2026 elicitation).
 
@@ -471,6 +530,7 @@ def build_server(*, local: bool = False, seed_host: Host | None = None,
     tool_registry = _install_tool_wrapper(mcp)
     _install_audit_middleware(mcp)
     _install_metrics_middleware(mcp)
+    _install_compact_middleware(mcp)
     if os.environ.get("WINRDP_CONFIRM_DESTRUCTIVE", "").strip() in ("1", "true", "yes", "on"):
         _install_confirm_middleware(mcp, DESTRUCTIVE)
 

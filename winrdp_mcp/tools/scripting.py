@@ -12,7 +12,7 @@ import os
 import shlex
 from typing import Any, Optional
 
-from .. import config, ps
+from .. import compact, config, ps
 from ..config import REMOTE_TMP
 from ..progress import Context, Progress
 from . import _validate as V
@@ -61,8 +61,11 @@ def _fmt_exec(alias: str, r, *, python: Optional[str] = None, interpreter: Optio
               max_output: int = 0, plain_text: Optional[bool] = None) -> Any:
     """Format an ExecResult for a tool: plain stdout string or stats-enriched dict."""
     limit = config.resolve_max_output(max_output)
-    out, cut_out, out_bytes = ps.cap_output(r.stdout, limit)
-    err, cut_err, err_bytes = ps.cap_output(r.stderr, limit)
+    tool = "run_python" if python is not None else "run_script"
+    out, cut_out, out_bytes, out_path = compact.spill_text(
+        r.stdout, limit, tool=tool, stream="stdout")
+    err, cut_err, err_bytes, err_path = compact.spill_text(
+        r.stderr, limit, tool=tool, stream="stderr")
     plain = config.env_bool("WINRDP_PLAIN_TEXT", False) if plain_text is None else bool(plain_text)
     if plain:
         return out
@@ -74,6 +77,10 @@ def _fmt_exec(alias: str, r, *, python: Optional[str] = None, interpreter: Optio
     d.update({"stdout": out, "stderr": err, "rc": r.rc,
               "truncated": cut_out or cut_err,
               "stdout_bytes": out_bytes, "stderr_bytes": err_bytes})
+    if out_path:
+        d["stdout_full_path"] = out_path
+    if err_path:
+        d["stderr_full_path"] = err_path
     return d
 
 
