@@ -301,8 +301,8 @@ meta-tool requires each inner tool to be registered and **rejects destructive to
 outright** — a destructive operation must be called directly so client-side annotation
 gating and server-side `WINRDP_CONFIRM_DESTRUCTIVE=1` elicitation always apply.
 
-`WINRDP_PROFILE=dynamic` is the lowest-context surface; `full` advertises ~27k schema tokens,
-while `dynamic` starts at ~8k and grows only as needed (measure either with
+`WINRDP_PROFILE=dynamic` is the lowest-context surface; `full` advertises ~31k schema tokens,
+while `dynamic` starts at ~10k and grows only as needed (measure either with
 `winrdp-mcp audit-tokens --profile …`).
 
 **Block the destructive edge** (keep everything else) — a good default for a shared fleet:
