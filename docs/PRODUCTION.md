@@ -283,14 +283,14 @@ not encryption or a security boundary; the box still receives the decoded file.
 
 ## 4. Least privilege: tool allow/block lists
 
-The server registers **169 tools** (168 across 17 modules plus the `batch` meta-tool). In
+The server registers **182 tools** (181 across 20 modules plus the `batch` meta-tool). In
 production, expose only what the operator actually needs. Start with a **profile**, then
 fine-tune with two CSV env vars that gate registration
 (`winrdp_mcp/server.py::_install_tool_wrapper`):
 
 | Variable | Semantics |
 |----------|-----------|
-| `WINRDP_PROFILE` | Curated module set: `full` (169), `admin` (134), `rdp` (113), `core` (95), or `dynamic` (48 start tools + `list_toolsets`/`enable_toolset`/`disable_toolset` so the model loads `files`, `admin`, `monitor`, `baseline`, … groups on demand; emits `tools/list_changed`). Applied first. |
+| `WINRDP_PROFILE` | Curated module set: `full` (182), `admin` (147), `rdp` (115), `core` (105), or `dynamic` (58 start tools + `list_toolsets`/`enable_toolset`/`disable_toolset` so the model loads `files`, `admin`, `monitor`, `baseline`, … groups on demand; emits `tools/list_changed`). Applied first. |
 | `WINRDP_ENABLED_TOOLS` | **Allowlist.** If set, **only** these tools are registered; everything else is hidden. |
 | `WINRDP_DISABLED_TOOLS` | **Blocklist.** These tools are skipped even if otherwise enabled. |
 
@@ -301,8 +301,8 @@ meta-tool requires each inner tool to be registered and **rejects destructive to
 outright** — a destructive operation must be called directly so client-side annotation
 gating and server-side `WINRDP_CONFIRM_DESTRUCTIVE=1` elicitation always apply.
 
-`WINRDP_PROFILE=dynamic` is the lowest-context surface; `full` advertises ~27k schema tokens,
-while `dynamic` starts at ~8k and grows only as needed (measure either with
+`WINRDP_PROFILE=dynamic` is the lowest-context surface; `full` advertises ~31k schema tokens,
+while `dynamic` starts at ~10k and grows only as needed (measure either with
 `winrdp-mcp audit-tokens --profile …`).
 
 **Block the destructive edge** (keep everything else) — a good default for a shared fleet:
@@ -347,10 +347,11 @@ Independently of the allowlist, every tool carries MCP `ToolAnnotations`
   Examples: `reboot`, `power_action`, `reboot_and_wait`, `file_delete`, `kill_process`,
   `user_delete`, `service_delete`, `reg_delete`, `firewall_delete`, `rdp_disable`,
   `clear_event_log`, `uninstall_software`, `remove_host`, `install_rdp_wrapper`,
-  `rdp_connect_to_console`, `baseline_restore`, `defender_exclusions_set`.
+  `rdp_connect_to_console`, `baseline_restore`, `defender_exclusions_set`,
+  `cleanup_apply`, `run_experiment`, `session_close`, `defender_scan_file`.
 - Everything else is mutating-but-not-destructive (create/set/start).
 
-The `full` profile classifies **56 read-only, 29 destructive, 84 mutating** (including
+The `full` profile classifies **61 read-only, 33 destructive, 88 mutating** (including
 `batch`). Tools that only act inside the target box also carry `openWorldHint=False`; the
 rest are open-world. Human-readable annotation titles are omitted by default to keep tool
 schemas small — set `WINRDP_TOOL_TITLES=1` if your client benefits from showing them.
@@ -395,11 +396,15 @@ export WINRDP_DEBUG=1        # or --debug on the serve/agent command
 ### Per-call audit log
 
 The server appends one JSONL record per tool call to `<data dir>/audit.log` by default
-(`WINRDP_HOME` overrides the directory). Each record has `ts`, `tool`, `host` (the `host`
-argument when passed; `null` for active-host calls), `ok`, `duration_ms`, and a redacted
-`error`; **arguments are not logged** because they can carry secrets or payloads. Writes use a lock and never break a tool call if the file is
-unwritable. Disable with `WINRDP_AUDIT_LOG=0` (`false`/`off`/`no` are also accepted), or
-rotate/archive the file under your normal log policy. Example:
+(`WINRDP_HOME` overrides the directory). Each record has `ts`, `tool`, `host`, `ok`,
+`duration_ms`, recursively redacted arguments, a small result summary and a redacted
+`error` (sensitive keys like `password`/`token`/`secret` become `***`; long values are
+truncated). The log
+rotates at `WINRDP_AUDIT_MAX_BYTES` (default 2 MiB) keeping `WINRDP_AUDIT_BACKUPS` (default
+3) backups. Writes use a lock and never break a tool call if the file is unwritable.
+Disable with `WINRDP_AUDIT_LOG=0` (`false`/`off`/`no` are also accepted). Read it with
+`audit_log_tail(tool=..., host=..., query=...)` (tool) or `winrdp://audit/recent`
+(resource). Example:
 
 ```json
 {"ts":"2026-12-20T12:00:00+0000","tool":"run_powershell","host":"vps1","ok":true,"duration_ms":412.7,"error":null}
@@ -441,9 +446,17 @@ Script/cmd runners cap output server-side by default at **50 000 chars**
 (`WINRDP_DEFAULT_MAX_OUTPUT`; `0` disables the default cap globally). Per call,
 `max_output=0`/omitted uses the server default, a positive value sets an explicit cap,
 and `max_output=-1` requests unlimited output; results report
-`truncated`/`stdout_bytes`/`stderr_bytes`. `plain_text=True` (or `WINRDP_PLAIN_TEXT=1`)
-returns stdout as a plain string instead of a wrapper object. Monitor tools cap their
-process and endpoint lists separately (`WINRDP_MONITOR_MAX_PROCESSES` /
+`truncated`/`stdout_bytes`/`stderr_bytes`. Truncated streams keep a preview inline and save
+the full redacted output under `<data dir>/outputs/` (`stdout_full_path`/`stderr_full_path`;
+disable saving with `WINRDP_SAVE_FULL_OUTPUT=0`). Independently, any text tool result over
+`WINRDP_RESPONSE_MAX_CHARS` (default 60 000; `0` disables) is compacted by server middleware
+into a JSON envelope with `preview` + `full_output_path` metadata (`WINRDP_COMPACT_PREVIEW_CHARS`,
+default 4000). Saved outputs are bounded per file (`WINRDP_OUTPUTS_MAX_FILE_BYTES`, default
+10 MiB) and the directory is pruned by age/count/total size (`WINRDP_OUTPUTS_MAX_AGE_DAYS` 7,
+`WINRDP_OUTPUTS_MAX_FILES` 200, `WINRDP_OUTPUTS_MAX_TOTAL_BYTES` 50 MiB). `screenshot` and
+`record_screen` avoid large base64 blobs unless `return_base64=True`. `plain_text=True` (or
+`WINRDP_PLAIN_TEXT=1`) returns stdout as a plain string instead of a wrapper object. Monitor
+tools cap their process and endpoint lists separately (`WINRDP_MONITOR_MAX_PROCESSES` /
 `WINRDP_MONITOR_MAX_CONNECTIONS`, default 500 each; per-call `max_processes` /
 `max_connections`, `0` = unlimited) and flag `processes_truncated`/`connections_truncated`.
 Together with `WINRDP_PROFILE=dynamic` and the default omission of annotation titles, these
@@ -711,7 +724,8 @@ Keep `WINRDP_VAULT_KEY` in the `EnvironmentFile` (mode `600`), not inline in the
 - [ ] **Least privilege** — `WINRDP_ENABLED_TOOLS` / `WINRDP_DISABLED_TOOLS` (or `WINRDP_PROFILE=dynamic`) set so only needed tools are exposed; destructive tools removed unless required.
 - [ ] **Client confirmation on** for `destructiveHint` tools (default in Claude Code), or server-side `WINRDP_CONFIRM_DESTRUCTIVE=1`; verified for `reboot`, `file_delete`, `uninstall_software`, `baseline_restore`, etc.
 - [ ] **Audit and metrics policy** — `audit.log` covers every call (disable with `WINRDP_AUDIT_LOG=0` if required); `WINRDP_TOOL_METRICS` off unless profiling; `audit-tokens`/`token-report` reviewed as needed; log rotation configured.
-- [ ] **Output/monitor caps** — `WINRDP_DEFAULT_MAX_OUTPUT` (default 50000), `WINRDP_MONITOR_MAX_PROCESSES`/`WINRDP_MONITOR_MAX_CONNECTIONS` (default 500) fit your client context; `WINRDP_PROFILE=dynamic` considered for lower tool-list cost.
+- [ ] **Output/monitor caps** — `WINRDP_DEFAULT_MAX_OUTPUT` (default 50000), `WINRDP_RESPONSE_MAX_CHARS` (default 60000), `WINRDP_MONITOR_MAX_PROCESSES`/`WINRDP_MONITOR_MAX_CONNECTIONS` (default 500) fit your client context; outputs spill/retention (`WINRDP_OUTPUTS_MAX_*`) and `WINRDP_SAVE_FULL_OUTPUT` match your data policy; `WINRDP_PROFILE=dynamic` considered for lower tool-list cost.
+- [ ] **Proxy settings reviewed** — if using `WINRDP_PROXY`/host `proxy` URLs with credentials, remember they are encrypted at rest (`proxy_enc`) and redacted from logs; `winrm_auth="auto"` never falls back to Basic over plain HTTP. Close persistent sessions (`session_close`) and review `outputs/`/`runs/` retention.
 - [ ] **HTTP transfer channel** — if used, leave the default routed bind (do not set wildcard `WINRDP_HTTP_TRANSFER_BIND`) unless on an isolated network; know that the target needs outbound reach to the controller port, and `allow_firewall=True` adds/removes a temporary rule.
 - [ ] **Logging to stderr only**; `WINRDP_DEBUG=1` available for diagnosis; confirmed no output goes to stdout.
 - [ ] **`WINRDP_WINRM_OP_TIMEOUT` tuned** for the fleet's responsiveness under load.

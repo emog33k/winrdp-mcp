@@ -29,8 +29,9 @@ Terminology used below:
 11. [WinRM auth fails behind a proxy/VPN (InvalidCredentials)](#11-winrm-auth-fails-behind-a-proxyvpn-invalidcredentials)
 12. [Output is truncated / monitor lists are capped](#12-output-is-truncated--monitor-lists-are-capped)
 13. [File transfer fails or is slow (HTTP pull, chunked upload, safe_transfer)](#13-file-transfer-fails-or-is-slow-http-pull-chunked-upload-safe_transfer)
-14. [Collecting debug info](#collecting-debug-info)
-15. [Production sizing & hardening quick reference](#production-sizing--hardening-quick-reference)
+14. [Sessions, experiments and Defender lab](#14-sessions-experiments-and-defender-lab)
+15. [Collecting debug info](#collecting-debug-info)
+16. [Production sizing & hardening quick reference](#production-sizing--hardening-quick-reference)
 
 ---
 
@@ -448,11 +449,25 @@ network path is not.
 **Fix.**
 
 - Run `diagnose_host(host="<alias>")` (or invoke the `fix_connection` prompt). It checks for
-  an intercepting proxy/VPN, which WinRM auth schemes the box offers, the real auth error,
-  and SSH. A verdict like *proxy breaking NTLM* tells you to route the box IPs **DIRECT** in
-  the proxy/VPN or use stateless Basic auth.
-- **Preferred:** bypass the proxy/VPN for the target IP and retry; NTLM over the direct
-  path keeps the payload encrypted.
+  an intercepting proxy/VPN, which WinRM auth schemes the box offers, tries direct and
+  proxy-aware auth combinations, reports the real auth error and SSH, and returns a verdict
+  with concrete fixes (`working` transport/auth/proxy plus recommendations).
+- **Use an explicit proxy:** `add_host(..., proxy="auto")` (or `WINRDP_PROXY=auto` for all
+  empty-proxy hosts) detects existing proxy env or common local SOCKS5 ports such as
+  `127.0.0.1:7897`; `proxy="direct"` forces direct; an explicit URL
+  (`socks5h://127.0.0.1:7897`) is passed to pywinrm. Proxy URL credentials are encrypted at
+  rest (`proxy_enc`) and redacted in logs/host listings. After changing proxy/auth settings
+  call `transport_reset(host=...)` (or `host="*"`) instead of restarting the server.
+- **Try `winrm_auth="auto"`:** it attempts NTLM then falls back to Basic **only over HTTPS**;
+  Basic is never auto-selected over plain HTTP. Explicit `winrm_auth="ntlm"`/`"basic"` is
+  respected.
+- **Diagnostics are explicit:** the "direct" attempt forces `proxy=None` (ignoring
+  HTTP(S)_PROXY/ALL_PROXY env vars) so a proxied success is never reported as direct, and
+  when interception is detected with no configured host proxy `diagnose_host` also probes an
+  auto-detected local SOCKS candidate. `PySocks` is a declared dependency, so `socks5h://`
+  URLs / `proxy="auto"` work on a clean install (e.g. `127.0.0.1:7897`).
+- **Preferred direct path:** if you control the proxy, route the box IPs DIRECT in the
+  proxy/VPN; NTLM over the direct path keeps the payload encrypted.
 - **If you must use Basic:** `enable_winrm(basic=True)` / `provision_host(enable_basic=True)`
   (or `rdp_bootstrap(enable_basic=True)` when only RDP works), then register the host with
   `add_host(..., winrm_auth="basic")` or set `WINRDP_DEFAULT_WINRM_AUTH=basic`. Basic sends
@@ -491,9 +506,24 @@ expected.
   `WINRDP_MONITOR_MAX_PROCESSES` / `WINRDP_MONITOR_MAX_CONNECTIONS` (`0` = unlimited;
   clamped to 100 000). Also consider reducing watched roots with
   `WINRDP_MONITOR_WATCH_PATHS`/`watch_paths`.
+- When a stream is truncated, the full text is saved by default under
+  `<WINRDP_HOME>/outputs/` (owner-only, redacted) and reported as
+  `stdout_full_path`/`stderr_full_path`; read that file (`file_read` locally / shell) instead
+  of re-running with unlimited output. Saved copies are capped at
+  `WINRDP_OUTPUTS_MAX_FILE_BYTES` (default 10 MiB) and old files are pruned by
+  `WINRDP_OUTPUTS_MAX_AGE_DAYS`/`WINRDP_OUTPUTS_MAX_FILES`/`WINRDP_OUTPUTS_MAX_TOTAL_BYTES`;
+  set `WINRDP_SAVE_FULL_OUTPUT=0` to disable saving (text and binary spills).
+- If a tool result itself is huge, server middleware automatically compacts text results
+  over `WINRDP_RESPONSE_MAX_CHARS` (default 60 000) into a JSON envelope with a short
+  `preview` and `full_output_path`; `WINRDP_COMPACT_PREVIEW_CHARS` tunes the preview. Set
+  `WINRDP_RESPONSE_MAX_CHARS=0` only if you want the full payload inline.
+- `screenshot`/`record_screen` no longer return large base64 blobs by default: they return a
+  native image block when available, otherwise save the PNG/GIF locally and return its path.
+  Pass `return_base64=True` to force inline base64.
 - If mojibake appears instead of truncation, set `console_encoding="cp866"`/`"cp1251"` on
   the host or `WINRDP_CONSOLE_ENCODING`; `WINRDP_CONSOLE_ENCODING_FALLBACKS` adds extra
-  fallback encodings.
+  fallback encodings. Decoding auto-scores cp866/cp1251/UTF-8/BOM and lazily detects the
+  remote OEM code page.
 
 ---
 
@@ -530,7 +560,67 @@ fails to connect; `safe_transfer` / `write_encoded` decode fails; a remote file 
   `$ErrorActionPreference='Stop'`. Upgrade if you see this on an older build.
 - **`file_download` / `download_file`:** verify `sha256`/`expected_size` when supplied; atomic
   writes and `.part` resume mean a failed transfer leaves the existing destination intact
-  and retries can continue from the partial file.
+  and retries can continue from the partial file. SMB/SFTP/local use a one-shot fast read
+  when no partial file exists (no per-chunk session churn); resumable chunks use
+  `WINRDP_DOWNLOAD_CHUNK` (default 32768 bytes, clamped 1024..262144). If the remote file
+  changed or the resumed hash mismatches, the transfer restarts once from zero; pass
+  `resume=False` or `cleanup_partial=True` to discard `<local>.part`/`.part.json`. Partial
+  files are created exclusively with 0600/O_NOFOLLOW — if a symlink or unexpected file is
+  planted at that path the download refuses rather than following it.
+- **Delta folder sync:** `sync_folder(delta=True)` compares remote size/mtime and hashes
+  same-size files; use `mirror=True, delta=True` to delete stale remote files without a full
+  wipe/re-upload. Check the returned `delta` block (`unchanged`, `changed`, `deleted`).
+
+---
+
+## 14. Sessions, experiments and Defender lab
+
+- **Persistent sessions:** `session_open` keeps cwd/variables/functions/modules/process env
+  across `session_run` calls. Windows workers run detached as a Scheduled Task from a private
+  per-session directory under the hardened `REMOTE_SECURE` root and exit after `idle_timeout`
+  seconds idle counted from command completion (default `WINRDP_SESSION_IDLE_TIMEOUT=1800`).
+  **Remote Windows workers run as SYSTEM**, not as the connected WinRM/SSH account — check
+  `run_as`/`context_warning` returned by `session_open`/`session_list`; local transports run
+  as the current user. Use `run_powershell(elevated=False)` for commands that need the
+  configured account context (USERPROFILE/HKCU/ownership). POSIX SSH uses an interactive
+  shell with the same idle expiry; it returns duration and changed environment variables, and
+  a shell that exits mid-command is reported as a shell-exit error. A timeout stops the current pipeline (`status=timeout`, `rc=124`) and leaves the
+  session usable. An exited/idle-expired worker is reported as `status:"exited"` (and cleaned
+  up); open a new session. `session_close` stops the worker tree, unregisters its task, and removes
+  staging; sessions are also closed when the server context closes. If opening fails on
+  Windows, ensure the account can create/run a scheduled task in the secure staging root; on
+  POSIX ensure your shell supports the interactive startup.
+- **`run_experiment` reports:** `upload` with `verified:true` precedes execution; `process`
+  includes `root_pid`/`exit_code`/`timed_out`/truncation; `network.tcp_outbound` lists
+  connections owned by tracked PIDs; `defender.events` covers the exact `window.start`/`end`
+  (`1115/1116/1117/1006/2001`) with `attribution={pids, remote_path_match}`. Optional
+  screenshot failures are reported in `screenshot` without aborting the report, manifest, or
+  cleanup; successful screenshots are saved privately under `<WINRDP_HOME>/outputs/`
+  (disabled when `WINRDP_SAVE_FULL_OUTPUT=0`). `cleanup=True` automatically removes only attributed artifacts (uploaded file,
+  created temp dirs, tracked process tree); before/after diff additions (tasks/Run keys/
+  firewall/services) are marked `unverified`, listed under `unverified_not_applied`, and
+  require an explicit `cleanup_apply(run_id=..., confirm=True)` after reviewing
+  `cleanup_preview` — so unrelated concurrent host changes are not silently deleted.
+  Protected system paths are refused in `refused`; already-absent items are idempotent. For
+  broader selection use `tag=` or `session=`.
+- **Defender lab:** `defender_snapshot` gives a compact status/preferences/exclusions/
+  detections/threats/events read. `defender_wait_events` polls with dedup and optional
+  `threat_name`/`path`/`process` substrings; pass `since_time=experiment["window"]["start"]`
+  to correlate. `defender_scan_file(path)` runs an elevated single-file scan via
+  `MpCmdRun -Scan -ScanType 3 -File` with bounded timeout — Defender may quarantine or
+  delete the file. `defender_realtime(enable=False)` requires `confirm=True`; without it the
+  call returns `needs_confirmation:true` and changes nothing. Tamper Protection can block
+  disabling realtime protection. If the auxiliary event query fails in `defender_snapshot` or
+  `defender_scan_file`, the status/scan results are still returned and the error is reported
+  under `events_error` or `events.error`.
+- **Matrix runs:** `run_matrix` reports per-host `passed`/`failed`/`timeout`/`error` with
+  isolated timeouts; one host's failure never aborts the rest. With `local_path`, uploads
+  are SHA-256 verified and removed after each host when `cleanup=True`; the auto-created
+  per-host parent directory is removed too, and cleanup reports `removed_upload`/`removed_dir`
+  plus `rc`/`error` if removal could not be verified.
+- **Audit tail:** `audit_log_tail(tool=..., host=..., query=...)` reads the rotated,
+  redacted JSONL audit log; `audit.log` rotates at `WINRDP_AUDIT_MAX_BYTES` keeping
+  `WINRDP_AUDIT_BACKUPS` backups.
 
 ---
 
@@ -605,8 +695,10 @@ Windows build of the target, and the box's RAM/vCPU (thrashing is size-related �
 | **Vault key** | Set `WINRDP_VAULT_KEY` to a strong passphrase; it encrypts stored passwords (Fernet). Without it a machine-local `vault.key` is used. |
 | **Per-op timeout** | `WINRDP_WINRM_OP_TIMEOUT` (seconds, default 180; read timeout = +30). Raise for slow boxes. |
 | **Tool surface** | Restrict with `WINRDP_PROFILE=dynamic|admin|rdp|core`, `WINRDP_ENABLED_TOOLS` (CSV allowlist), or `WINRDP_DISABLED_TOOLS` (CSV blocklist, e.g. `reboot,file_delete`). |
-| **Context caps** | `WINRDP_DEFAULT_MAX_OUTPUT` (default 50000 chars; `max_output=-1` per call), `WINRDP_MONITOR_MAX_PROCESSES`/`WINRDP_MONITOR_MAX_CONNECTIONS` (default 500 each; `0` unlimited); `winrdp-mcp token-report` to profile output sizes. |
-| **Audit/metrics** | Per-call `audit.log` on by default (disable `WINRDP_AUDIT_LOG=0`); `WINRDP_TOOL_METRICS=1` opt-in sizes/hashes-only JSONL; rotate logs. |
+| **Context caps** | `WINRDP_DEFAULT_MAX_OUTPUT` (default 50000 chars; `max_output=-1` per call), `WINRDP_RESPONSE_MAX_CHARS` (default 60000; `0` disables), `WINRDP_COMPACT_PREVIEW_CHARS` (default 4000), `WINRDP_MONITOR_MAX_PROCESSES`/`WINRDP_MONITOR_MAX_CONNECTIONS` (default 500 each; `0` unlimited); `winrdp-mcp token-report` to profile output sizes. Spilled outputs under `<WINRDP_HOME>/outputs/` are cap/pruned via `WINRDP_OUTPUTS_MAX_*`; `WINRDP_SAVE_FULL_OUTPUT=0` disables them. |
+| **Audit/metrics** | Per-call `audit.log` on by default (disable `WINRDP_AUDIT_LOG=0`), rotated by `WINRDP_AUDIT_MAX_BYTES`/`WINRDP_AUDIT_BACKUPS`; redacted args + result summary. `WINRDP_TOOL_METRICS=1` opt-in sizes/hashes-only JSONL. |
 | **HTTP transfer** | `file_upload(channel="http")` binds the routed operator interface by default (no wildcard), serves only `/x/<token>` over plain HTTP, and tears down in a finally; target needs outbound reach to the controller port. |
+| **Proxy** | `WINRDP_PROXY` / host `proxy` = `auto`, `direct`, or explicit URL. Proxy credentials encrypted at rest (`proxy_enc`) and redacted. `winrm_auth=auto` falls back to Basic only over HTTPS. Use `diagnose_host`/`transport_reset`. |
+| **Sessions / experiments / runs** | Persistent sessions stage under `REMOTE_SECURE` with per-session DACLs, idle-expire and clean up on close; `cleanup_apply` requires `confirm=True` and refuses protected paths. Manifests live under `<WINRDP_HOME>/runs/`; review/prune them. `defender_realtime(enable=False)` requires `confirm=True`. |
 | **Baselines** | Snapshots under `<WINRDP_HOME>/baselines/<alias>/` can include command lines and backed-up files — protect with owner-only ACLs and prune; `baseline_restore` is destructive and supports `dry_run=True`. |
 | **Secrets on the box** | Elevated runs / `user_create` / `service_create` briefly place a secret on a command line or temp `.ps1`; `cmdkey` stores the RDP password on the **operator** machine. Secrets are never returned to the model and logs redact them. |

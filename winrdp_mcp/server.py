@@ -64,7 +64,9 @@ READONLY = {
     "wait_for_window", "tail_file", "ocr_screen", "record_screen", "port_forward_list",
     "health_report", "whoami_priv", "failed_logons", "list_open_ports",
     "list_toolsets", "diagnose_host", "task_status", "defender_events",
-    "baseline_diff", "baseline_list",
+    "defender_snapshot", "defender_wait_events",
+    "baseline_diff", "baseline_list", "cleanup_preview", "session_list",
+    "audit_log_tail",
 }
 
 # Destructive tools: delete data, kill processes, cut access, or reboot. Clients should
@@ -77,7 +79,8 @@ DESTRUCTIVE = {
     "install_rdp_wrapper", "uac_set", "rdp_connect_to_console", "rdp_set_port",
     "unpersist_service", "task_stop", "defender_exclusion_remove",
     "defender_quarantine_restore", "defender_history_clear",
-    "baseline_restore", "defender_exclusions_set",
+    "baseline_restore", "defender_exclusions_set", "cleanup_apply", "run_experiment",
+    "session_close", "defender_scan_file",
 }
 
 # Idempotent writers: converge the box to a desired state, so re-running with the same
@@ -89,7 +92,7 @@ IDEMPOTENT = {
     "rdp_allow_multiple_sessions", "grant_acl", "take_own", "make_dir",
     "defender_exclusion_add", "defender_realtime", "file_delete", "remove_host",
     "enable_toolset", "disable_toolset", "defender_exclusion_remove",
-    "defender_exclusions_set", "baseline_restore",
+    "defender_exclusions_set", "baseline_restore", "transport_reset", "cleanup_apply",
 }
 
 # Tools whose reach stays inside the target box (no internet/third-party endpoints) are a
@@ -106,8 +109,11 @@ CLOSED_WORLD = {
     "list_startup", "list_installed_software", "list_windows", "ui_find",
     "health_report", "whoami_priv", "failed_logons", "list_open_ports",
     "list_staged_tools", "list_windows", "task_status", "defender_events",
+    "defender_snapshot", "defender_wait_events",
     "defender_exclusion_add", "defender_exclusions_set", "baseline_save",
     "baseline_diff", "baseline_list", "baseline_restore", "monitor_process",
+    "transport_reset", "cleanup_preview", "cleanup_apply", "session_list",
+    "session_close", "audit_log_tail",
 }
 
 # Acronyms that should stay upper-cased in the human-readable display title.
@@ -150,27 +156,17 @@ def _csv_env(key: str) -> set[str]:
 _audit_lock = threading.Lock()
 
 
-def _audit_write(tool: str, host, ok: bool, ms: float, error: str | None) -> None:
-    """Append one JSONL record per tool call. Args are NOT logged (they can hold secrets)."""
-    line = {
-        "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "tool": tool,
-        "host": str(host) if host else None,
-        "ok": ok,
-        "duration_ms": round(ms, 1),
-        "error": log.redact(error) if error else None,
-    }
-    try:
-        with _audit_lock:
-            with open(config.data_dir() / "audit.log", "a", encoding="utf-8") as f:
-                f.write(json.dumps(line, ensure_ascii=False) + "\n")
-    except Exception as e:  # noqa: BLE001 — auditing must never break a tool call
-        _log.debug("audit write failed: %s", e)
+def _audit_write(tool: str, host, ok: bool, ms: float, error: str | None,
+                 args=None, summary: dict | None = None) -> None:
+    """Append one redacted JSONL record per tool call (delegates to winrdp_mcp.audit)."""
+    from . import audit
+    audit.record(tool, host, ok, ms, error, args=args, summary=summary)
 
 
 def _install_audit_middleware(mcp: FastMCP) -> None:
     """Per-call audit log (JSONL under the data dir). WINRDP_AUDIT_LOG=0 disables it."""
-    if os.environ.get("WINRDP_AUDIT_LOG", "").strip().lower() in ("0", "false", "off", "no"):
+    from . import audit
+    if not audit.enabled():
         return
     try:
         from fastmcp.server.middleware import Middleware
@@ -184,14 +180,20 @@ def _install_audit_middleware(mcp: FastMCP) -> None:
             args = getattr(context.message, "arguments", None) or {}
             host = args.get("host") if isinstance(args, dict) else None
             started = time.time()
-            ok, err = True, None
+            ok, err, result = True, None, None
             try:
-                return await call_next(context)
+                result = await call_next(context)
+                return result
             except Exception as e:
                 ok, err = False, f"{type(e).__name__}: {e}"
                 raise
             finally:
-                _audit_write(name, host, ok, (time.time() - started) * 1000, err)
+                try:
+                    summary = audit.summarize_result(result)
+                except Exception:  # noqa: BLE001
+                    summary = {}
+                _audit_write(name, host, ok, (time.time() - started) * 1000, err,
+                             args=args, summary=summary)
 
     mcp.add_middleware(Audit())
     _log.info("per-call audit log enabled (%s)", config.data_dir() / "audit.log")
@@ -257,6 +259,74 @@ def _install_metrics_middleware(mcp: FastMCP) -> None:
 
     mcp.add_middleware(Metrics())
     _log.info("token metrics enabled (%s)", token_audit.metrics_path())
+
+
+def _install_compact_middleware(mcp: FastMCP) -> None:
+    """Automatic token/output compaction for oversized text tool results.
+
+    Any text result larger than WINRDP_RESPONSE_MAX_CHARS (default 60,000; 0 disables) is
+    replaced by a compact JSON envelope with a preview and full_output_path (full text
+    spilled to the private local outputs dir). Normal-sized responses are untouched, so
+    default schemas do not change; native image blocks are left intact.
+    """
+    from . import compact
+
+    if compact.response_limit() <= 0:
+        return
+    try:
+        from fastmcp.server.middleware import Middleware
+        from fastmcp.tools.tool import ToolResult
+        from mcp.types import TextContent
+    except Exception:  # pragma: no cover
+        _log.warning("compact-output middleware unavailable: this FastMCP lacks middleware")
+        return
+
+    class CompactOutput(Middleware):
+        async def on_call_tool(self, context, call_next):
+            result = await call_next(context)
+            limit = compact.response_limit()
+            if limit <= 0:
+                return result
+            content = getattr(result, "content", None)
+            if not content:
+                return result
+            text_parts: list[str] = []
+            for item in content:
+                if getattr(item, "type", None) == "text" or hasattr(item, "text"):
+                    text_parts.append(str(getattr(item, "text", "")))
+                else:
+                    # Preserve mixed/image content untouched; binary blocks are already
+                    # explicit results (e.g. screenshot image blocks).
+                    return result
+            if not text_parts:
+                return result
+            combined = "\n".join(text_parts)
+            if len(combined) <= limit:
+                return result
+            tool_name = getattr(context.message, "name", "")
+            new_text, meta = compact.compact_payload(tool_name, combined, limit)
+            # Preserve the original structured-content shape: FastMCP wraps list-returning
+            # tools as {"result": [...]} per their output schema, so putting the envelope
+            # dict there directly would violate that schema.
+            orig_struct = getattr(result, "structured_content", None)
+            if (isinstance(orig_struct, dict) and set(orig_struct.keys()) == {"result"}
+                    and isinstance(orig_struct.get("result"), list)):
+                new_structured = {"result": [meta]}
+            else:
+                new_structured = meta
+            try:
+                compacted = ToolResult(
+                    content=[TextContent(type="text", text=new_text)],
+                    structured_content=new_structured,
+                    is_error=bool(getattr(result, "is_error", False)),
+                )
+                return compacted
+            except Exception as e:  # noqa: BLE001 — never fail a tool call over compaction
+                _log.debug("compact middleware failed to rebuild result: %s", e)
+                return result
+
+    mcp.add_middleware(CompactOutput())
+    _log.info("automatic output compaction enabled (limit=%d chars)", compact.response_limit())
 
 
 def _install_confirm_middleware(mcp: FastMCP, destructive: set[str]) -> None:
@@ -469,6 +539,7 @@ def build_server(*, local: bool = False, seed_host: Host | None = None,
     tool_registry = _install_tool_wrapper(mcp)
     _install_audit_middleware(mcp)
     _install_metrics_middleware(mcp)
+    _install_compact_middleware(mcp)
     if os.environ.get("WINRDP_CONFIRM_DESTRUCTIVE", "").strip() in ("1", "true", "yes", "on"):
         _install_confirm_middleware(mcp, DESTRUCTIVE)
 

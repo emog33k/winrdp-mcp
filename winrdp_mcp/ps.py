@@ -53,13 +53,102 @@ def split_ps_streams(stdout: str, stderr: str) -> tuple[str, str]:
     return stdout, new_stderr
 
 
-def decode_console(data: bytes, encoding: str = "") -> str:
+_CODEPAGE_CODECS = {
+    437: "cp437",
+    850: "cp850",
+    852: "cp852",
+    855: "cp855",
+    866: "cp866",
+    1251: "cp1251",
+    1252: "cp1252",
+    65001: "utf-8",
+}
+
+
+def encoding_for_codepage(codepage: int) -> str:
+    """Map a Windows code page number to a Python codec name ('' if unknown/unsupported)."""
+    try:
+        cp = int(codepage)
+    except (TypeError, ValueError):
+        return ""
+    if cp <= 0:
+        return ""
+    cand = _CODEPAGE_CODECS.get(cp, f"cp{cp}")
+    try:
+        codecs.lookup(cand)
+    except LookupError:
+        return ""
+    return cand
+
+
+def local_oem_encoding() -> str:
+    """Best-guess non-UTF-8 console codec for the machine this server runs on.
+
+    On Windows this is the active OEM code page (GetOEMCP — cp866 on Russian Windows,
+    cp437/cp850 on English); elsewhere it is the process locale preference unless that
+    already is UTF-8. Used only as a tie-breaker/fallback when output is not valid UTF-8.
+    """
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            cp = int(ctypes.windll.kernel32.GetOEMCP())
+            enc = encoding_for_codepage(cp)
+            if enc and enc != "utf-8":
+                return enc
+            return ""
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        pref = locale.getpreferredencoding(False) or ""
+    except Exception:  # noqa: BLE001
+        return ""
+    norm = pref.lower().replace("_", "-")
+    return "" if norm in ("utf-8", "utf8", "cp65001") else pref
+
+
+# Letters frequent in ordinary Russian text, used to choose between plausible single-byte
+# decodings (cp866 vs cp1251 both decode almost any high byte to some printable glyph).
+_COMMON_RU_LETTERS = frozenset("оеаинтсрвлкмдпуяыьгзбчйхжшюцщэфъ")
+
+
+def _score_decoded_text(text: str) -> float:
+    score = 0.0
+    for ch in text:
+        o = ord(ch)
+        if ch in "\r\n\t ":
+            score += 1.0
+        elif o < 32:
+            score -= 50.0
+        elif "Ѐ" <= ch <= "ӿ":
+            low = ch.lower()
+            score += 6.0 if low in _COMMON_RU_LETTERS else 1.0
+            if ch.islower():
+                score += 0.5
+        elif ch.isalpha():
+            score += 2.0 if o < 128 else -1.0
+        elif ch in " .,:;-_/\\()[]{}'\"=+@#%&":
+            score += 0.5
+        elif 0x2500 <= o <= 0x259F:
+            score -= 3.0
+        elif ch.isprintable():
+            score += 0.2
+        else:
+            score -= 5.0
+    return score
+
+
+def decode_console(data: bytes, encoding: str = "", fallback_encoding: Any = "") -> str:
     """Decode bytes from a remote console/command without crashing on a codepage mismatch.
 
-    UTF-8 is preferred (our PowerShell prologue sets Console.OutputEncoding to UTF-8), then a
-    UTF-16 BOM, then an explicit ``encoding`` / ``WINRDP_CONSOLE_ENCODING``, then the
-    operator locale + common Windows OEM/ANSI codepages. Never raises: the final fallback
-    is UTF-8 with replacement so a stray byte can't turn a whole tool call into a traceback.
+    Order: BOM (UTF-8/UTF-16), an explicit ``encoding`` / ``WINRDP_CONSOLE_ENCODING``
+    override, strict UTF-8 (our PowerShell prologue sets Console.OutputEncoding and
+    $OutputEncoding to UTF-8), then a scored guess among non-UTF-8 codepages. The guess
+    prefers ``fallback_encoding`` (may be a zero-arg callable invoked lazily — e.g. the
+    host's detected OEM code page, so no extra remote round-trip happens for UTF-8 output),
+    ``WINRDP_CONSOLE_ENCODING_FALLBACKS``, the local locale/OEM code page, and finally
+    cp866/cp1251/cp1252/cp437/cp850/latin-1. Never raises: the last resort is UTF-8 with
+    replacement.
     """
     if not data:
         return ""
@@ -79,19 +168,44 @@ def decode_console(data: bytes, encoding: str = "") -> str:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         pass
+    if callable(fallback_encoding):
+        try:
+            fallback_encoding = fallback_encoding() or ""
+        except Exception:  # noqa: BLE001
+            fallback_encoding = ""
     candidates: list[str] = []
-    pref = locale.getpreferredencoding(False)
-    if pref:
-        candidates.append(pref)
+    if fallback_encoding:
+        candidates.append(str(fallback_encoding))
     env_fb = os.environ.get("WINRDP_CONSOLE_ENCODING_FALLBACKS", "")
     if env_fb.strip():
         candidates.extend(p.strip() for p in env_fb.split(",") if p.strip())
-    candidates.extend(["cp866", "cp1251", "cp1252", "latin-1"])
+    try:
+        pref = locale.getpreferredencoding(False)
+    except Exception:  # noqa: BLE001
+        pref = ""
+    if pref:
+        candidates.append(pref)
+    local_oem = local_oem_encoding()
+    if local_oem:
+        candidates.append(local_oem)
+    candidates.extend(["cp866", "cp1251", "cp1252", "cp437", "cp850", "latin-1"])
+    best_text: str | None = None
+    best_score = float("-inf")
+    seen: set[str] = set()
     for cand in candidates:
+        key = cand.lower().replace("_", "-")
+        if key in seen:
+            continue
+        seen.add(key)
         try:
-            return data.decode(cand)
+            decoded = data.decode(cand)
         except (UnicodeDecodeError, LookupError):
             continue
+        score = _score_decoded_text(decoded)
+        if best_text is None or score > best_score:
+            best_text, best_score = decoded, score
+    if best_text is not None:
+        return best_text
     return data.decode("utf-8", "replace")
 
 
@@ -120,6 +234,7 @@ _PROLOGUE = (
     "$ErrorActionPreference='Stop';"
     "$ProgressPreference='SilentlyContinue';"
     "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+    "$OutputEncoding=[Text.Encoding]::UTF8;"
 )
 
 # Sentinels bracket the JSON payload so we can extract it even if a cmdlet prints

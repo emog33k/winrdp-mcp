@@ -9,9 +9,10 @@ then give a concrete recommendation.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 from . import config, log
+from . import proxy as proxy_mod
 from .transports import SSHTransport, port_open
 from .vault import Host
 
@@ -23,33 +24,62 @@ _log = log.get("diag")
 _DEAD_IP = "192.0.2.1"
 
 
-def _www_authenticate(host: str, port: int, timeout: float = 6.0) -> Optional[str]:
-    """Return the WinRM endpoint's advertised auth schemes (the 401 WWW-Authenticate), or None."""
+_UNSET = object()
+
+
+def _www_authenticate(host: str, port: int, timeout: float = 6.0,
+                      proxy: Optional[str] = None) -> Optional[str]:
+    """Return the WinRM endpoint's advertised auth schemes (the 401 WWW-Authenticate), or None.
+
+    Direct probes use a Session with ``trust_env=False`` so HTTP(S)_PROXY/ALL_PROXY env
+    vars cannot silently make a "direct" result go through a proxy.
+    """
     try:
         import requests
-        r = requests.post(f"http://{host}:{port}/wsman", data="", timeout=timeout)
+        s = requests.Session()
+        proxies = proxy_mod.requests_proxies(proxy) if proxy else None
+        if proxies:
+            r = s.post(
+                f"http://{host}:{port}/wsman", data="", timeout=timeout,
+                proxies=proxies,
+            )
+        else:
+            s.trust_env = False
+            r = s.post(f"http://{host}:{port}/wsman", data="", timeout=timeout)
         return r.headers.get("WWW-Authenticate")
     except Exception as e:  # noqa: BLE001
         return f"(no response: {type(e).__name__})"
 
 
-def _try_winrm_auth(h: Host, auth: str, timeout: float = 15.0) -> dict:
-    """Attempt a real WinRM call with a specific auth scheme; classify the outcome."""
+def _try_winrm_auth(h: Host, auth: str, timeout: float = 15.0,
+                    proxy: Any = _UNSET) -> dict:
+    """Attempt a real WinRM call with a specific auth scheme; classify the outcome.
+
+    ``proxy`` semantics: omitted/``_UNSET`` = pywinrm default (legacy env handling),
+    explicit ``None`` = force direct (no env proxy), or a proxy URL string.
+    """
     try:
         import winrm
         scheme = "https" if h.use_ssl else "http"
         port = h.winrm_https_port if h.use_ssl else h.winrm_port
         user = f"{h.domain}\\{h.username}" if h.domain else h.username
-        s = winrm.Session(
-            f"{scheme}://{h.host}:{port}/wsman",
+        kwargs = dict(
             auth=(user, h.password), transport=auth,
             # Honor the host's configured TLS posture instead of always disabling validation.
             server_cert_validation=getattr(h, "winrm_cert_validation", "ignore"),
         )
+        if proxy is not _UNSET:
+            kwargs["proxy"] = proxy
+        s = winrm.Session(f"{scheme}://{h.host}:{port}/wsman", **kwargs)
         r = s.run_ps("$env:COMPUTERNAME")
+        out = {"auth": auth, "ok": r.status_code == 0}
+        if proxy is not _UNSET and proxy is not None:
+            out["proxy"] = proxy_mod.redact_proxy_url(proxy)
         if r.status_code == 0:
-            return {"auth": auth, "ok": True, "computername": r.std_out.decode(errors="replace").strip()}
-        return {"auth": auth, "ok": False, "error": r.std_err.decode(errors="replace")[:200]}
+            out["computername"] = r.std_out.decode(errors="replace").strip()
+        else:
+            out["error"] = r.std_err.decode(errors="replace")[:200]
+        return out
     except Exception as e:  # noqa: BLE001
         msg = str(e)
         low = msg.lower()
@@ -63,7 +93,10 @@ def _try_winrm_auth(h: Host, auth: str, timeout: float = 15.0) -> dict:
             kind = "basic-needs-allowunencrypted"
         else:
             kind = "error"
-        return {"auth": auth, "ok": False, "kind": kind, "error": msg[:200]}
+        out = {"auth": auth, "ok": False, "kind": kind, "error": msg[:200]}
+        if proxy is not _UNSET and proxy is not None:
+            out["proxy"] = proxy_mod.redact_proxy_url(proxy)
+        return out
 
 
 def diagnose(h: Host) -> dict:
@@ -100,33 +133,63 @@ def diagnose(h: Host) -> dict:
                                    if intercepts else "raw TCP connect results")
 
     # 3) What auth schemes does the WinRM listener advertise?
+    host_proxy = getattr(h, "proxy", "") or ""
+    proxy_cand = proxy_mod.proxy_candidate(host_proxy, h.host)
+    if not proxy_cand and intercepts:
+        # No explicit proxy configured (or "direct"): still probe an auto-detected local
+        # SOCKS/env proxy so diagnostics can report a working route through TUN/proxy.
+        detected = proxy_mod.detect_proxy(h.host)
+        if detected not in (None, "legacy_requests"):
+            proxy_cand = detected
+    safe_proxy = proxy_mod.redact_proxy_url(proxy_cand) if proxy_cand else None
+    rep["proxy_candidate"] = safe_proxy
     offered = _www_authenticate(h.host, h.winrm_port)
+    if (not offered or str(offered).startswith("(no response")) and proxy_cand:
+        offered = _www_authenticate(h.host, h.winrm_port, proxy=proxy_cand)
     rep["winrm_offers"] = offered
     offers_basic = bool(offered and "Basic" in offered)
 
-    # 4) Actually try to authenticate. Try the configured scheme, then the other, so we can say
-    #    which one WOULD work.
+    # 4) Actually try to authenticate. Try the configured scheme, then the other, so we can
+    #    say which one WOULD work. For each scheme test direct first, then through the
+    #    resolved proxy (if one applies) — a transparent/rotating proxy commonly breaks
+    #    connection-oriented NTLM while a SOCKS5h proxy preserves it.
     attempts = []
-    primary = (h.winrm_auth or "ntlm").lower()
+    configured_auth = (h.winrm_auth or "ntlm").lower()
+    primary = "ntlm" if configured_auth == "auto" else configured_auth
     order = [primary]
-    for a in ("ntlm", "basic"):
-        if a == primary:
-            continue
-        # Never probe Basic as a fallback over plain HTTP: Basic sends the password in a
-        # reversible header, and an on-path attacker could force the primary NTLM attempt
-        # to fail just to capture it. Over HTTPS, or if the operator explicitly configured
-        # winrm_auth='basic', probing it is fine.
-        if a == "basic" and not h.use_ssl:
-            continue
-        order.append(a)
+    if configured_auth == "auto":
+        # auto opts into Basic fallback only over HTTPS; never probe Basic over plain HTTP.
+        order = ["ntlm"] + (["basic"] if h.use_ssl else [])
+    else:
+        for a in ("ntlm", "basic"):
+            if a == primary:
+                continue
+            # Never probe Basic as a fallback over plain HTTP: Basic sends the password in a
+            # reversible header, and an on-path attacker could force the primary NTLM attempt
+            # to fail just to capture it. Over HTTPS, or if the operator explicitly configured
+            # winrm_auth='basic', probing it is fine.
+            if a == "basic" and not h.use_ssl:
+                continue
+            order.append(a)
     winrm_ok = False
+    working = None
     for auth in order:
-        res = _try_winrm_auth(h, auth)
-        attempts.append(res)
-        if res.get("ok"):
-            winrm_ok = True
+        combos = [None] + ([proxy_cand] if proxy_cand else [])
+        for px in combos:
+            # Pass proxy=None explicitly for the direct attempt so pywinrm does not fall
+            # back to legacy env-proxy handling and mislabel a proxied success as direct.
+            res = _try_winrm_auth(h, auth, proxy=px)
+            attempts.append(res)
+            if res.get("ok"):
+                winrm_ok = True
+                working = {"transport": "winrm", "auth": auth,
+                           "proxy": (proxy_mod.redact_proxy_url(px) if px is not None
+                                     else "direct")}
+                break
+        if winrm_ok:
             break
     rep["winrm_attempts"] = attempts
+    rep["working"] = working
 
     # 5) SSH reachability (real banner/handshake).
     try:
@@ -143,11 +206,32 @@ def diagnose(h: Host) -> dict:
 
     # 6) Verdict + targeted recommendation.
     if winrm_ok:
-        good = next(a["auth"] for a in attempts if a.get("ok"))
-        rep["verdict"] = f"WinRM works with auth='{good}'."
-        if good != primary:
+        good = working or {}
+        auth_used = good.get("auth")
+        proxy_used = good.get("proxy", "direct")
+        if proxy_used == "direct":
+            rep["verdict"] = f"WinRM works with auth='{auth_used}' (direct)."
+            if configured_auth == "auto" and auth_used != "ntlm":
+                rep["recommendations"].append(
+                    f"Re-register the host with winrm_auth='{auth_used}' (add_host ... "
+                    f"winrm_auth='{auth_used}').")
+        else:
+            rep["verdict"] = (f"WinRM works with auth='{auth_used}' through proxy {proxy_used}. "
+                              "The direct route is broken by the operator network/proxy.")
+            auth_note = (
+                "If the box offers Basic and NTLM stays flaky through the proxy, use "
+                "winrm_auth='auto' (HTTPS only fallback) or winrm_auth='basic'."
+                if h.use_ssl else
+                "On plain HTTP winrm_auth='auto' will not fall back to Basic; use an explicit "
+                "winrm_auth='basic' only if you accept its cleartext risk, or prefer HTTPS."
+            )
             rep["recommendations"].append(
-                f"Re-register the host with winrm_auth='{good}' (add_host ... winrm_auth='{good}').")
+                f"Register the host with proxy='{proxy_used}' (add_host ... proxy='{proxy_used}') "
+                f"or set WINRDP_PROXY={proxy_used}; then call transport_reset(). {auth_note}")
+            if auth_used != primary:
+                rep["recommendations"].append(
+                    f"Also re-register with winrm_auth='{auth_used}' (add_host ... "
+                    f"winrm_auth='{auth_used}').")
     else:
         rejected = [a for a in attempts if a.get("kind") == "credentials-rejected"]
         ntlm_rej = any(a["auth"] == "ntlm" and a.get("kind") == "credentials-rejected" for a in attempts)
@@ -155,13 +239,18 @@ def diagnose(h: Host) -> dict:
             rep["verdict"] = ("WinRM rejects NTLM while the operator network intercepts "
                               "connections — the proxy is almost certainly breaking the NTLM "
                               "handshake (the password itself may be fine).")
+            rec = ("Register the host with a working proxy (add_host ... proxy='auto' or "
+                   "proxy='socks5h://127.0.0.1:7897') so NTLM travels over SOCKS5h, or ")
             if not offers_basic:
                 rep["recommendations"].append(
-                    "Enable Basic on the box: enable_winrm(basic=True) (or paste "
+                    rec + "enable Basic on the box: enable_winrm(basic=True) (or paste "
                     "rdp_bootstrap(enable_basic=True)'s command), then add_host(winrm_auth='basic').")
             else:
                 rep["recommendations"].append(
-                    "The box already offers Basic — re-register with winrm_auth='basic'.")
+                    rec + ("re-register with winrm_auth='basic' (or winrm_auth='auto')."
+                           if h.use_ssl else
+                           "re-register with winrm_auth='basic' (explicit; auto never falls "
+                           "back over plain HTTP)."))
         elif rejected:
             rep["verdict"] = "Credentials were rejected by the box (check username/password)."
             rep["recommendations"].append(

@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 from typing import Any, Optional
 
-from .. import config, ps
+from .. import compact, config, ps
 from ..models import ExecResult
 
 try:  # rich image return when available
@@ -18,6 +18,28 @@ def _clip(text: str, limit: int) -> tuple[str, bool]:
     """Server-side output cap. limit<=0 means unlimited."""
     clipped, cut, _ = ps.cap_output(text, limit)
     return clipped, cut
+
+
+def _capture_png(ctx, host=None, session_id: Optional[int] = None) -> tuple[bytes, str]:
+    """Capture the interactive desktop as PNG bytes; returns (data, error)."""
+    cap = (
+        "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;"
+        "$b=[Windows.Forms.SystemInformation]::VirtualScreen;"
+        "$bmp=New-Object Drawing.Bitmap $b.Width,$b.Height;"
+        "$g=[Drawing.Graphics]::FromImage($bmp);"
+        "$g.CopyFromScreen($b.X,$b.Y,0,0,$bmp.Size);"
+        "$ms=New-Object IO.MemoryStream;"
+        "$bmp.Save($ms,[Drawing.Imaging.ImageFormat]::Png);"
+        "[Convert]::ToBase64String($ms.ToArray())"
+    )
+    r = ctx.exec_ps(cap, host=host, as_user=True, session_id=session_id, timeout=60)
+    b64 = "".join(ln.strip() for ln in r.stdout.splitlines() if ln.strip())
+    if not b64:
+        return b"", (r.stderr or "no image captured (is an RDP session connected?)")
+    try:
+        return base64.b64decode(b64), ""
+    except Exception as e:  # noqa: BLE001
+        return b"", f"invalid screenshot payload: {e}"
 
 
 def register(mcp, ctx) -> None:
@@ -42,15 +64,22 @@ def register(mcp, ctx) -> None:
                         session_id=session_id, loopback=loopback, timeout=timeout,
                         kill_on_timeout=kill_on_timeout, wrap=True)
         limit = config.resolve_max_output(max_output)
-        out, cut_out, out_bytes = ps.cap_output(r.stdout, limit)
-        err, cut_err, err_bytes = ps.cap_output(r.stderr, limit)
+        out, cut_out, out_bytes, out_path = compact.spill_text(
+            r.stdout, limit, tool="run_powershell", stream="stdout")
+        err, cut_err, err_bytes, err_path = compact.spill_text(
+            r.stderr, limit, tool="run_powershell", stream="stderr")
         effective_plain = (config.env_bool("WINRDP_PLAIN_TEXT", False)
                            if plain_text is None else bool(plain_text))
         if effective_plain:
             return out
-        return {"stdout": out, "stderr": err, "rc": r.rc,
-                "truncated": cut_out or cut_err,
-                "stdout_bytes": out_bytes, "stderr_bytes": err_bytes}
+        result = {"stdout": out, "stderr": err, "rc": r.rc,
+                  "truncated": cut_out or cut_err,
+                  "stdout_bytes": out_bytes, "stderr_bytes": err_bytes}
+        if out_path:
+            result["stdout_full_path"] = out_path
+        if err_path:
+            result["stderr_full_path"] = err_path
+        return result
 
     @mcp.tool
     def run_cmd(command: str, host: Optional[str] = None, timeout: int = 120,
@@ -61,11 +90,18 @@ def register(mcp, ctx) -> None:
         t = ctx.transport_for(host)
         r = t.run_cmd(command, timeout=timeout)
         limit = config.resolve_max_output(max_output)
-        out, cut_out, out_bytes = ps.cap_output(r.stdout, limit)
-        err, cut_err, err_bytes = ps.cap_output(r.stderr, limit)
-        return {"stdout": out, "stderr": err, "rc": r.rc,
-                "truncated": cut_out or cut_err,
-                "stdout_bytes": out_bytes, "stderr_bytes": err_bytes}
+        out, cut_out, out_bytes, out_path = compact.spill_text(
+            r.stdout, limit, tool="run_cmd", stream="stdout")
+        err, cut_err, err_bytes, err_path = compact.spill_text(
+            r.stderr, limit, tool="run_cmd", stream="stderr")
+        result = {"stdout": out, "stderr": err, "rc": r.rc,
+                  "truncated": cut_out or cut_err,
+                  "stdout_bytes": out_bytes, "stderr_bytes": err_bytes}
+        if out_path:
+            result["stdout_full_path"] = out_path
+        if err_path:
+            result["stderr_full_path"] = err_path
+        return result
 
     @mcp.tool
     def system_info(host: Optional[str] = None) -> dict:
@@ -139,26 +175,29 @@ def register(mcp, ctx) -> None:
 
     @mcp.tool
     def screenshot(host: Optional[str] = None, monitor: int = 0,
-                   session_id: Optional[int] = None):
-        """Capture the interactive RDP desktop and return it as an image from the logged-on user's session. Requires a connected session; session_id picks one on a multi-session host."""
-        cap = (
-            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;"
-            "$b=[Windows.Forms.SystemInformation]::VirtualScreen;"
-            "$bmp=New-Object Drawing.Bitmap $b.Width,$b.Height;"
-            "$g=[Drawing.Graphics]::FromImage($bmp);"
-            "$g.CopyFromScreen($b.X,$b.Y,0,0,$bmp.Size);"
-            "$ms=New-Object IO.MemoryStream;"
-            "$bmp.Save($ms,[Drawing.Imaging.ImageFormat]::Png);"
-            "[Convert]::ToBase64String($ms.ToArray())"
-        )
-        r = ctx.exec_ps(cap, host=host, as_user=True, session_id=session_id, timeout=60)
-        b64 = "".join(ln.strip() for ln in r.stdout.splitlines() if ln.strip())
-        if not b64:
-            return {"error": "no image captured (is an RDP session connected?)", "stderr": r.stderr}
-        raw = base64.b64decode(b64)
+                   session_id: Optional[int] = None, return_base64: bool = False):
+        """Capture the interactive RDP desktop from the logged-on user's session and
+        return it as an image block when possible. Requires a connected session;
+        session_id picks one on a multi-session host. Large base64 blobs are not returned
+        by default: if native image blocks are unavailable the PNG is saved to the local
+        outputs dir and its path/metadata returned; pass return_base64=True to explicitly
+        request {"image_base64": ...} instead."""
+        raw, err = _capture_png(ctx, host=host, session_id=session_id)
+        if err:
+            return {"error": err}
+        if return_base64:
+            return {"image_base64": base64.b64encode(raw).decode("ascii"), "format": "png",
+                    "bytes": len(raw)}
         if Image is not None:
             return Image(data=raw, format="png")
-        return {"image_base64": b64, "format": "png", "bytes": len(raw)}
+        saved = compact.save_binary_output("screenshot", raw, suffix="png")
+        if not saved.get("saved"):
+            return {"ok": False, "format": "png", "bytes": len(raw),
+                    "error": f"could not save screenshot: {saved.get('error')}",
+                    "hint": "pass return_base64=True to receive the PNG inline"}
+        return {"ok": True, "format": "png", "bytes": len(raw), "path": saved["path"],
+                "note": "native image return unavailable; saved PNG locally; pass "
+                        "return_base64=True to receive image_base64 inline"}
 
     @mcp.tool
     def reboot(host: Optional[str] = None, delay_seconds: int = 5, force: bool = True) -> dict:

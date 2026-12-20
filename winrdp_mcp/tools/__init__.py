@@ -5,9 +5,11 @@ from __future__ import annotations
 from . import (
     admin,
     baseline,
+    experiment,
     files,
     gui,
     hosts,
+    matrix,
     monitor,
     network,
     ops,
@@ -15,6 +17,7 @@ from . import (
     rdp,
     scheduling,
     scripting,
+    sessions,
     software,
     system,
     tunnel,
@@ -23,7 +26,8 @@ from . import (
 )
 
 MODULES = [hosts, provisioning, system, scripting, files, admin, rdp, software, network,
-           windows, gui, waiters, scheduling, tunnel, ops, monitor, baseline]
+           windows, gui, waiters, scheduling, tunnel, ops, monitor, baseline, experiment,
+           matrix, sessions]
 
 
 def _short(mod) -> str:
@@ -34,9 +38,11 @@ def _short(mod) -> str:
 # default 'full' exposes everything. A leaner profile keeps the model's tool list focused.
 PROFILES = {
     "full": None,  # everything
-    "core": {"hosts", "provisioning", "system", "scripting", "files", "admin", "ops", "waiters"},
+    "core": {"hosts", "provisioning", "system", "scripting", "files", "admin", "ops",
+             "waiters", "experiment", "matrix", "sessions"},
     "admin": {"hosts", "provisioning", "system", "scripting", "files", "admin", "network",
-              "windows", "software", "ops", "waiters", "scheduling", "tunnel"},
+              "windows", "software", "ops", "waiters", "scheduling", "tunnel", "experiment",
+              "matrix", "sessions"},
     "rdp": {"hosts", "provisioning", "system", "files", "admin", "rdp", "gui", "ops"},
 }
 

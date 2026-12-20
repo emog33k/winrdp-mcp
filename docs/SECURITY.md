@@ -51,11 +51,15 @@ tools against it acceptable.
 
 ### At rest: Fernet-encrypted inventory
 
-Host passwords are the only field encrypted at rest. The inventory lives at
-`WINRDP_HOME\inventory.json` (default `%APPDATA%\winrdp-mcp\inventory.json` on Windows) as
-readable JSON — alias, host, port, username, transport hints, and tags are stored in the
-clear so the file stays auditable. Each password is stored as `password_enc`, a Fernet token
-(**AES-128-CBC + HMAC-SHA256**, authenticated encryption). See `winrdp_mcp/vault.py`.
+Host passwords and any proxy URL credentials are the only fields encrypted at rest. The
+inventory lives at `WINRDP_HOME\inventory.json` (default `%APPDATA%\winrdp-mcp\inventory.json`
+on Windows) as readable JSON — alias, host, port, username, transport hints, and tags are
+stored in the clear so the file stays auditable; a proxy spec is stored as given (without
+userinfo when possible) plus `proxy_enc` when the URL carries credentials. Each password is
+stored as `password_enc`, a Fernet token (**AES-128-CBC + HMAC-SHA256**, authenticated
+encryption). See `winrdp_mcp/vault.py`. Proxy credentials are also registered for exact-match
+log redaction, and proxy URLs are structurally masked (`://***@host`) in logs and
+`Host.redacted()`.
 
 ### The key: `WINRDP_VAULT_KEY` vs. the on-disk `vault.key`
 
@@ -131,11 +135,20 @@ Two layers scrub secrets from log records (`redact`):
    the common shapes:
 
    ```
-   /pass:<value>
-   /RP "<value>"
-   password=<value> | password: <value>
+   /pass:<value> | /RP "<value>"
+   password=<value> | password: <value>   (and JSON "password": "<value>")
    ConvertTo-SecureString '<value>'
+   ConnectionString=...Password=<value>; | Password=<value>;
+   Authorization: Bearer|Basic <value> | Bearer <value>
+   proxy URL authority: scheme://user:pass@host
    ```
+
+The same redaction is applied to audit-log arguments/summaries and to spilled full outputs
+(JSON payloads are walked key-aware so `password`/`token`/`secret`-style keys become `***`
+even when quoted). Spilled outputs and screenshots live in `<data dir>/outputs/` created
+owner-only, with per-file/age/count/total-size caps; `WINRDP_SAVE_FULL_OUTPUT=0` disables
+both text and binary spills. Redaction is a safety net — a tool result itself is still
+returned to the model and may legitimately contain target data.
 
 A `_RedactFilter` runs `redact()` over each record's message before it is emitted. Note this
 operates on the record message string; keep `WINRDP_DEBUG` **off** in shared or logged
@@ -161,6 +174,29 @@ Over WinRM against a **non-builtin local admin** with `LocalAccountTokenFilterPo
 session already holds a high-integrity full token, so `is_elevated()` returns true and
 elevated ops run **directly** — no scheduled task and no staged `.ps1` at all. The temp-file
 exposure above applies specifically to the filtered-token fallback (SSH, non-elevated local).
+
+**Persistent sessions, experiments and downloads (0.3).** Windows persistent sessions stage
+their worker and command/result queues in a fresh per-session directory under
+`C:\ProgramData\winrdp-mcp\secure` (created after `ensure_remote_dirs(require_admin=True)`
+hardens the shared roots, per-session DACL, `O_NOFOLLOW`-style exclusive/private file
+creation); POSIX sessions use `umask 077`, `chmod 600` command files, and idle expiry with
+cleanup. The worker start
+directory is passed as a parameterized argument, never interpolated into script text.
+Remote Windows session workers run as **SYSTEM** (Scheduled Task principal), not as the
+connected WinRM/SSH account; `session_open`/`session_list` report `run_as` and a
+`context_warning` so this is explicit, and the docs note the USERPROFILE/HKCU/ownership
+difference. Run commands needing the configured account via `run_powershell` instead.
+`run_experiment`/`cleanup_apply` validate artifact names and task paths, canonicalize paths,
+refuse protected system locations, and `cleanup_apply` requires explicit `confirm=True`.
+Automatic `run_experiment(cleanup=True)` removes only attributed artifacts (uploaded file,
+created temp dirs, tracked process tree); before/after baseline diff additions (tasks, Run
+keys, firewall rules, services) are marked `unverified` and left for explicit confirmed
+`cleanup_apply`, preventing deletion of unrelated concurrent host changes.
+`defender_scan_file` may let Defender quarantine/delete the scanned file and is annotated
+destructive; `defender_realtime(enable=False)` makes no change without `confirm=True`.
+Resumable download partial files (`<local>.part` + `.part.json`) are created exclusively
+with 0600 permissions and `O_NOFOLLOW`, checked with `lstat`/`fstat` identity before hashing
+or atomic replace, so a planted symlink or pre-existing file cannot redirect writes.
 
 **Encoded/safe transfers on the target.** `write_encoded` and `file_upload(safe_transfer=True)`
 decode into a sibling temp (`<dest>.winrdp_dec_<rand>.tmp`), verify SHA-256, then move it into
@@ -192,9 +228,17 @@ permissive and should be tightened for anything on an untrusted network.
   itself stop an on-path attacker who can also satisfy the auth challenge relay/MITM
   conditions. `open_transport` deliberately prefers HTTP 5985 unless the host opts into SSL,
   because NTLM already encrypts the payload and it is the fast standard path.
-- **`Basic` auth is cleartext.** The provisioning script enables `Basic` as a fallback; over
-  HTTP with `AllowUnencrypted`, Basic credentials are plaintext. The default `winrm_auth` is
-  `ntlm`, so this only bites if you explicitly select `basic`. Do not use `basic` over HTTP.
+- **`Basic` auth is cleartext.** The default provisioning script does not enable Basic;
+  `enable_basic=True`/`winrm_auth="auto"` can opt in, but over HTTP with `AllowUnencrypted`
+  Basic credentials are plaintext. The default `winrm_auth` is `ntlm`, so this only bites if
+  you explicitly select `basic`. `winrm_auth="auto"` tries NTLM then Basic fallback **only
+  over HTTPS** — Basic is never auto-selected over plain HTTP. Do not use `basic` over HTTP.
+- **Proxy-aware transport.** `proxy="auto"`, a `WINRDP_PROXY` value, or an explicit URL in
+  `add_host(proxy=...)` passes a proxy to pywinrm; it never edits Clash/system proxy config.
+  A proxy that terminates or rotates connections still breaks NTLM — prefer `diagnose_host`
+  to pick a working direct/proxy/auth combination, and remember any proxy you add is part of
+  your trust path for target traffic. Proxy credentials are encrypted at rest (`proxy_enc`)
+  and redacted.
 - **Cert validation defaults to `ignore`** (`winrm_cert_validation="ignore"` on `Host`). Over
   HTTPS 5986 this accepts self-signed certs — convenient, but MITM-exploitable. The transport
   logs a warning when SSL is used with validation disabled:
@@ -311,7 +355,7 @@ possibly-elevated command line. Where a value is both quoted and validated (e.g.
 
 ### Per-tool allowlist / blocklist
 
-The 169 tools (168 across 17 modules + `batch`) can be narrowed at startup via a **profile** (`WINRDP_PROFILE=full|dynamic|admin|rdp|core`) or per-tool environment variables (`winrdp_mcp/server.py`):
+The 182 tools (181 across 20 modules + `batch`) can be narrowed at startup via a **profile** (`WINRDP_PROFILE=full|dynamic|admin|rdp|core`) or per-tool environment variables (`winrdp_mcp/server.py`):
 
 ```powershell
 # Register ONLY these tools (everything else is not exposed to the client):
@@ -359,10 +403,14 @@ Before pointing winrdp-mcp at anything beyond a disposable lab box:
       secret store. Exclude it from broad backups/sync, and prune baseline snapshots (which
       can include command lines and backed-up target files) when no longer needed.
 - [ ] **Review telemetry/context settings.** `audit.log` records tool name/host/outcome/
-      duration metadata (never raw args) by default — disable with `WINRDP_AUDIT_LOG=0` if not
-      permitted. Keep `WINRDP_TOOL_METRICS` off outside profiling. Output caps
-      (`WINRDP_DEFAULT_MAX_OUTPUT`) and monitor caps (`WINRDP_MONITOR_MAX_PROCESSES`/
-      `WINRDP_MONITOR_MAX_CONNECTIONS`) bound what a noisy target can return to the model.
+      duration plus redacted arguments/result summary by default — disable with
+      `WINRDP_AUDIT_LOG=0` if not permitted, and tune `WINRDP_AUDIT_MAX_BYTES`/
+      `WINRDP_AUDIT_BACKUPS`. Keep `WINRDP_TOOL_METRICS` off outside profiling. Output caps
+      (`WINRDP_DEFAULT_MAX_OUTPUT`, `WINRDP_RESPONSE_MAX_CHARS`), spill retention
+      (`WINRDP_OUTPUTS_MAX_*`, `WINRDP_SAVE_FULL_OUTPUT`) and monitor caps
+      (`WINRDP_MONITOR_MAX_PROCESSES`/`WINRDP_MONITOR_MAX_CONNECTIONS`) bound what a noisy
+      target can return to the model or leave on the operator disk. Close persistent sessions
+      (`session_close`) and prune `runs/`/`outputs/` when no longer needed.
 - [ ] **Keep the HTTP transfer bind narrow.** Do not set wildcard
       `WINRDP_HTTP_TRANSFER_BIND`/`http_bind` on untrusted networks; the one-shot server is
       plain HTTP with a token in the URL path.

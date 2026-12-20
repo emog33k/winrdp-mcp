@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from .. import elevation, ps
+from .. import compact, elevation, ps
 from ..models import ExecResult
 
 try:  # rich image return for record_screen when available
@@ -389,8 +389,9 @@ def register(mcp, ctx) -> None:
     # ------------------------------------------------------------------ record
     @mcp.tool
     def record_screen(host: Optional[str] = None, seconds: int = 5, fps: int = 4,
-                      max_width: int = 960, session_id: Optional[int] = None):
-        """Record the desktop for a few seconds and return an animated GIF. Requires a connected session. Frames are downscaled to max_width and shipped base64 over WinRM, so keep it short. session_id optional."""
+                      max_width: int = 960, session_id: Optional[int] = None,
+                      return_base64: bool = False):
+        """Record the desktop for a few seconds and return an animated GIF. Requires a connected session. Frames are downscaled to max_width and shipped base64 over WinRM, so keep it short. session_id optional. By default large base64 is avoided (native image block when available, otherwise the GIF is saved locally and its path returned); pass return_base64=True to explicitly request {"gif_base64": ...}."""
         frames = max(1, min(int(seconds) * max(1, int(fps)), 60))
         delay_ms = int(1000 / max(1, int(fps)))
         cs = max(1, delay_ms // 10)
@@ -427,6 +428,15 @@ def register(mcp, ctx) -> None:
         if not b64:
             return {"error": "no recording captured (is an interactive session connected?)", "stderr": r.stderr}
         raw = base64.b64decode(b64)
+        if return_base64:
+            return {"gif_base64": b64, "bytes": len(raw)}
         if Image is not None:
             return Image(data=raw, format="gif")
-        return {"gif_base64": b64, "bytes": len(raw)}
+        saved = compact.save_binary_output("record_screen", raw, suffix="gif")
+        if not saved.get("saved"):
+            return {"ok": False, "bytes": len(raw),
+                    "error": f"could not save recording: {saved.get('error')}",
+                    "hint": "pass return_base64=True to receive gif_base64 inline"}
+        return {"ok": True, "bytes": len(raw), "path": saved["path"],
+                "note": "native image return unavailable; saved GIF locally; pass "
+                        "return_base64=True to receive gif_base64 inline"}

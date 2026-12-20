@@ -21,15 +21,19 @@ import binascii
 import gzip
 import hashlib
 import io
+import json
 import os
 import shlex
 import socket
+import stat
 import subprocess
+import tempfile
 import threading
 from dataclasses import dataclass
 from typing import Optional
 
 from . import config, log, ps
+from . import proxy as proxy_mod
 from .config import REMOTE_TMP
 
 _log = log.get("transport")
@@ -68,6 +72,17 @@ class TransportError(RuntimeError):
     pass
 
 
+class DownloadVerificationError(TransportError):
+    """A downloaded file's SHA-256 did not match the caller's expected digest."""
+
+    def __init__(self, message: str, *, sha256: str = "", expected: str = "",
+                 bytes: int = 0) -> None:
+        super().__init__(message)
+        self.sha256 = sha256
+        self.expected = expected
+        self.bytes = bytes
+
+
 def port_open(host: str, port: int, timeout: float = 3.0) -> bool:
     try:
         with socket.create_connection((host, port), timeout=timeout):
@@ -103,6 +118,34 @@ _MAX_INLINE_PS = 2400
 CHANNEL_MBPS = {"local": 150.0, "smb": 20.0, "sftp": 8.0, "chunked": 0.4}
 
 
+def _finalize_upload_script(remote_path: str, tmp: str, state: str, expected_sha256: str) -> str:
+    """PowerShell body: decode base64 temp -> gunzip -> verify original SHA-256 -> atomically
+    place the destination. Any failure removes temp/state/partial so a retry starts clean."""
+    return (
+        "$ErrorActionPreference='Stop';"
+        f"$p={ps.ps_string(remote_path)};$t={ps.ps_string(tmp)};$s={ps.ps_string(state)};"
+        "$u=$p+'.upload.tmp';"
+        "try{"
+        "$c=[Convert]::FromBase64String((Get-Content -LiteralPath $t -Raw));"
+        "$mi=New-Object System.IO.MemoryStream(,$c);"
+        "$gz=New-Object System.IO.Compression.GZipStream($mi,"
+        "[System.IO.Compression.CompressionMode]::Decompress);"
+        "$mo=New-Object System.IO.MemoryStream;$gz.CopyTo($mo);$gz.Dispose();$mi.Dispose();"
+        "$b=$mo.ToArray();$mo.Dispose();"
+        "$sh=[Security.Cryptography.SHA256]::Create();"
+        "$h=[BitConverter]::ToString($sh.ComputeHash($b)).Replace('-','').ToLowerInvariant();"
+        "$sh.Dispose();"
+        f"if($h -ne {ps.ps_string(expected_sha256)})"
+        "{throw ('upload verification failed: SHA-256 mismatch, got '+$h)};"
+        "[IO.File]::WriteAllBytes($u,$b);"
+        "Move-Item -LiteralPath $u -Destination $p -Force;"
+        "Remove-Item -LiteralPath $t,$s -Force"
+        "}catch{"
+        "Remove-Item -LiteralPath $u,$t,$s -Force -ErrorAction SilentlyContinue;throw"
+        "}"
+    )
+
+
 def transfer_eta_seconds(total_bytes: int, channel: str | None) -> float:
     """Rough seconds to move ``total_bytes`` over ``channel`` (None = chunked fallback)."""
     rate = CHANNEL_MBPS.get(channel or "chunked", CHANNEL_MBPS["chunked"])
@@ -115,6 +158,14 @@ class Transport:
     name = "base"
     _console_encoding: str = ""
     _elevated: Optional[bool] = None  # cached: does this session already hold a full token?
+
+    def _fallback_encoding(self) -> str:
+        """Codec used only if output is not valid UTF-8 and no explicit override is set."""
+        return ""
+
+    def _decode_output(self, data: bytes) -> str:
+        return ps.decode_console(data, self._console_encoding,
+                                 fallback_encoding=self._fallback_encoding)
 
     def is_elevated(self) -> bool:
         """True if the current session already runs with a full (elevated) admin token.
@@ -191,8 +242,9 @@ class Transport:
 
         # gzip first: the fallback's cost is round-trips, and its usual payload (a staged .ps1)
         # compresses ~3-5x, so this cuts chunk count proportionally. The box decompresses on
-        # finalize. (Incompressible data costs ~18 bytes of header — negligible.)
-        payload = gzip.compress(data)
+        # finalize. mtime=0 makes the compressed bytes deterministic so the resume digest
+        # matches across calls (gzip's default header timestamp changes every second).
+        payload = gzip.compress(data, mtime=0)
         digest = hashlib.sha256(payload).hexdigest()
         b64 = base64.b64encode(payload).decode("ascii")
         tmp = remote_path + ".gz.b64"
@@ -253,21 +305,446 @@ class Transport:
                     progress(done, total)
                 except Exception:  # noqa: BLE001 — progress must never break the upload
                     pass
-        # decode base64 → gunzip → write the file, all on the box.
+        # decode base64 → gunzip → verify original SHA-256 → atomic replace, all on the box.
         self.run_ps(
-            "$ErrorActionPreference='Stop';"
-            f"$c=[Convert]::FromBase64String((Get-Content -LiteralPath {ps.ps_string(tmp)} -Raw));"
-            "$mi=New-Object System.IO.MemoryStream(,$c);"
-            "$gz=New-Object System.IO.Compression.GZipStream($mi,[System.IO.Compression.CompressionMode]::Decompress);"
-            "$mo=New-Object System.IO.MemoryStream;$gz.CopyTo($mo);$gz.Dispose();$mi.Dispose();"
-            f"[IO.File]::WriteAllBytes({ps.ps_string(remote_path)},$mo.ToArray());$mo.Dispose();"
-            f"Remove-Item -LiteralPath {ps.ps_string(tmp)},{ps.ps_string(state)} -Force",
+            _finalize_upload_script(remote_path, tmp, state,
+                                    hashlib.sha256(data).hexdigest()),
             timeout=timeout,
         ).raise_for_status("finalize upload")
 
     def upload_chunked(self, data: bytes, remote_path: str, timeout: int = 300, progress=None) -> None:
         """Force the chunked fallback upload (ignoring any fast file channel)."""
         Transport.upload(self, data, remote_path, timeout=timeout, progress=progress)
+
+    def discard_upload_state(self, remote_path: str, timeout: int = 60) -> None:
+        """Remove any leftover chunked-upload temp/state files for ``remote_path``."""
+        try:
+            tmp = remote_path + ".gz.b64"
+            state = remote_path + ".gz.state"
+            part = remote_path + ".upload.tmp"
+            self.run_ps(
+                "$ErrorActionPreference='SilentlyContinue';"
+                f"Remove-Item -LiteralPath {ps.ps_string(tmp)},"
+                f"{ps.ps_string(state)},{ps.ps_string(part)} -Force -ErrorAction SilentlyContinue",
+                timeout=timeout,
+            )
+        except Exception:  # noqa: BLE001 — best-effort cleanup
+            pass
+
+    # ---- resilient download primitives ------------------------------------
+    def remote_stat(self, remote_path: str, timeout: int = 120) -> dict:
+        """Return ``{"size": int, "mtime": int}`` for a remote file (PowerShell default).
+
+        ``mtime`` is an opaque, monotonically comparable file timestamp (UTC ticks on
+        Windows, nanoseconds on local/POSIX); it is only compared for equality to detect a
+        changed remote file between resumed download attempts.
+        """
+        script = (
+            "$ErrorActionPreference='Stop';"
+            f"$i=Get-Item -LiteralPath {ps.ps_string(remote_path)} -ErrorAction Stop;"
+            "@{size=[int64]$i.Length;mtime=[int64]$i.LastWriteTimeUtc.Ticks}|ConvertTo-Json -Compress"
+        )
+        r = self.run_ps(script, timeout=timeout, idempotent=True)
+        r.raise_for_status("stat remote file")
+        line = ((r.stdout or "").strip().splitlines() or [""])[-1].strip()
+        try:
+            data = json.loads(line)
+        except Exception as e:  # noqa: BLE001
+            raise TransportError(f"stat remote file: unparseable output: {line[:200]}") from e
+        return {"size": int(data.get("size", 0) or 0),
+                "mtime": int(data.get("mtime", 0) or 0)}
+
+    def read_remote_chunk(self, remote_path: str, offset: int, length: int,
+                          timeout: int = 120) -> bytes:
+        """Read up to ``length`` bytes at ``offset`` from a remote file (PowerShell default)."""
+        script = (
+            "$ErrorActionPreference='Stop';"
+            f"$p={ps.ps_string(remote_path)};$off={int(offset)};$n={int(length)};"
+            "$fs=[IO.File]::Open($p,'Open','Read','ReadWrite');"
+            "try{$fs.Seek($off,'Begin')|Out-Null;"
+            "$buf=New-Object byte[] $n;$read=0;"
+            "while($read -lt $n){$r=$fs.Read($buf,$read,$n-$read);"
+            "if($r -le 0){break};$read+=$r};"
+            "Write-Output ('WINRDP_B64:'+[Convert]::ToBase64String($buf,0,$read))"
+            "}finally{$fs.Dispose()}"
+        )
+        r = self.run_ps(script, timeout=timeout, idempotent=True)
+        r.raise_for_status("read remote file")
+        payload = ""
+        for line in (r.stdout or "").splitlines():
+            if line.startswith("WINRDP_B64:"):
+                payload = line[len("WINRDP_B64:"):].strip()
+                break
+        else:
+            # Some wrappers may strip/indent the marker; fall back to the last clean line.
+            lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+            payload = lines[-1] if lines else ""
+        try:
+            return base64.b64decode(payload) if payload else b""
+        except Exception as e:  # noqa: BLE001
+            raise TransportError(f"read remote file: invalid base64 chunk: {e}") from e
+
+    def _try_fast_download(self, remote_path: str, timeout: int) -> Optional[bytes]:
+        """Override to fetch a whole file through a one-shot fast channel; None = no fast."""
+        return None
+
+    @staticmethod
+    def _download_chunk_size() -> int:
+        try:
+            n = int(config.env_int("WINRDP_DOWNLOAD_CHUNK", 32768))
+        except Exception:  # noqa: BLE001
+            n = 32768
+        return max(1024, min(n, 262144))
+
+    @staticmethod
+    def _part_identity_matches(part: str, identity: tuple) -> bool:
+        try:
+            st = os.lstat(part)
+        except OSError:
+            return False
+        return (stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode)
+                and (st.st_dev, st.st_ino) == identity)
+
+    @classmethod
+    def _remove_local_partial(cls, part: str, meta: str,
+                              identity: Optional[tuple] = None) -> None:
+        if part and (identity is None or cls._part_identity_matches(part, identity)):
+            try:
+                os.unlink(part)  # unlink never follows a symlink
+            except OSError:
+                pass
+        try:
+            os.unlink(meta)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _read_part_meta(meta: str) -> Optional[dict]:
+        """Read the partial identity file without following symlinks."""
+        try:
+            lst = os.lstat(meta)
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                return None
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(meta, flags)
+            try:
+                with os.fdopen(fd, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                raise
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _write_part_meta(parent: str, meta: str, identity: dict) -> None:
+        """Best-effort atomically write identity via a private 0600 mkstemp file."""
+        fd_tmp = None
+        tmp = None
+        try:
+            fd_tmp, tmp = tempfile.mkstemp(prefix=".winrdp_part_", suffix=".json.tmp",
+                                           dir=parent)
+            try:
+                os.fchmod(fd_tmp, 0o600)
+            except (AttributeError, OSError):
+                pass
+            f = os.fdopen(fd_tmp, "w", encoding="utf-8")
+            fd_tmp = None
+            with f:
+                json.dump(identity, f, separators=(",", ":"))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, meta)  # replaces a planted symlink itself, never its target
+            tmp = None
+        except OSError:
+            pass
+        finally:
+            if fd_tmp is not None:
+                try:
+                    os.close(fd_tmp)
+                except OSError:
+                    pass
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _create_secure_part(part: str) -> tuple[int, tuple]:
+        """Create a fresh partial file exclusively (0600, O_NOFOLLOW), or fail closed."""
+        try:
+            lst = os.lstat(part)
+        except FileNotFoundError:
+            lst = None
+        if lst is not None:
+            if stat.S_ISDIR(lst.st_mode):
+                raise TransportError(f"partial path is a directory: {part}")
+            try:
+                os.unlink(part)  # removes a symlink itself, never follows it
+            except OSError as e:
+                raise TransportError(f"cannot replace stale partial file: {e}") from e
+        flags = (os.O_RDWR | os.O_CREAT | os.O_EXCL
+                 | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            fd = os.open(part, flags, 0o600)
+        except OSError as e:
+            raise TransportError(f"cannot create partial file securely: {e}") from e
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):
+                pass
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise TransportError(f"partial file is not a regular file: {part}")
+            return fd, (st.st_dev, st.st_ino)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _open_existing_part(part: str) -> Optional[tuple[int, int, str, tuple]]:
+        """Securely open an existing regular partial for resume; None = restart from zero.
+
+        Refuses symlinks/non-regular files, opens with O_NOFOLLOW, and checks the opened
+        descriptor matches the lstat identity (TOCTOU) before trusting it.
+        """
+        try:
+            lst = os.lstat(part)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+            raise TransportError(f"refusing non-regular partial file: {part}")
+        flags = os.O_RDWR | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(part, flags, 0o600)
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise TransportError(f"cannot open partial file securely: {e}") from e
+        try:
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode)
+                    or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino)
+                    or st.st_size != lst.st_size):
+                os.close(fd)
+                return None
+            try:
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):
+                pass
+            return fd, int(st.st_size), (st.st_dev, st.st_ino)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _hash_part(part: str, identity: tuple) -> str:
+        """SHA-256 of the partial via a verified O_NOFOLLOW descriptor (no path race)."""
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(part, flags)
+        except OSError as e:
+            raise TransportError(f"cannot reopen partial file securely: {e}") from e
+        try:
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode)
+                    or (st.st_dev, st.st_ino) != identity):
+                raise TransportError("partial file changed during download")
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        h = hashlib.sha256()
+        with os.fdopen(fd, "rb") as f:
+            for block in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(block)
+        return h.hexdigest()
+
+    def download_to_file(self, remote_path: str, local_path: str, *, timeout: int = 300,
+                         expected_sha256: str = "", resume: bool = True, progress=None,
+                         cleanup_partial: bool = False, max_bytes: int = 0) -> dict:
+        """Download a remote file with resumable chunks, SHA-256 verification and atomic
+        replacement of ``local_path``.
+
+        Partial bytes live in ``local_path.part`` with a small ``.part.json`` identity file
+        (remote path/size/mtime). An interrupted transfer keeps the partial file for a later
+        resume unless ``cleanup_partial=True``. If the remote file changed between attempts
+        (or a resumed partial fails the expected hash), the partial is discarded and the
+        download restarts once from byte 0. ``expected_sha256`` (hex) is verified before the
+        final rename; on mismatch the destination is left untouched and partial files are
+        removed. Raises :class:`DownloadVerificationError` on digest mismatch and
+        :class:`TransportError` on other transfer failures.
+        """
+        parent = os.path.dirname(os.path.abspath(local_path)) or "."
+        os.makedirs(parent, exist_ok=True)
+        part = local_path + ".part"
+        meta = local_path + ".part.json"
+        want = (expected_sha256 or "").strip().lower()
+        chunk_size = self._download_chunk_size()
+        attempts = 0
+        max_attempts = 2
+
+        while True:
+            attempts += 1
+            stat = self.remote_stat(remote_path, timeout=min(timeout, 120))
+            total = int(stat.get("size", 0))
+            if max_bytes and total > max_bytes:
+                raise TransportError(
+                    f"remote file is {total} bytes, above the {max_bytes} byte limit")
+            identity = {
+                "remote_path": remote_path,
+                "size": total,
+                "mtime": stat.get("mtime", 0),
+            }
+
+            # Fast one-shot channel (SMB/SFTP) when no partial path exists at all (not even
+            # a planted symlink). It is still verified/atomically placed; failures drop the
+            # channel and fall through to the chunked resumable path below.
+            if attempts == 1 and not os.path.lexists(part):
+                try:
+                    fast = self._try_fast_download(remote_path, timeout)
+                except Exception as e:  # noqa: BLE001
+                    _log.debug("fast download failed (%s); resumable chunk fallback", e)
+                    fast = None
+                if fast is not None:
+                    if max_bytes and len(fast) > max_bytes:
+                        raise TransportError(
+                            f"remote file is {len(fast)} bytes, above the {max_bytes} byte limit")
+                    part_id: Optional[tuple] = None
+                    try:
+                        fd, part_id = self._create_secure_part(part)
+                        try:
+                            f = os.fdopen(fd, "wb")
+                        except Exception:
+                            os.close(fd)
+                            raise
+                        with f:
+                            f.write(fast)
+                            f.flush()
+                            os.fsync(f.fileno())
+                        got = hashlib.sha256(fast).hexdigest()
+                        if want and got != want:
+                            self._remove_local_partial(part, meta, part_id)
+                            raise DownloadVerificationError(
+                                f"download verification failed: SHA-256 {got} does not match "
+                                f"expected {want}", sha256=got, expected=want, bytes=len(fast))
+                        if not self._part_identity_matches(part, part_id):
+                            raise TransportError("partial file changed during download")
+                        os.replace(part, local_path)
+                        try:
+                            os.unlink(meta)
+                        except OSError:
+                            pass
+                        if progress is not None:
+                            try:
+                                progress(len(fast), len(fast))
+                            except Exception:  # noqa: BLE001
+                                pass
+                        return {"ok": True, "bytes": len(fast), "sha256": got,
+                                "verified": bool(want), "resumed": False, "resumed_from": 0,
+                                "attempts": 1, "channel": self.file_channel() or "chunked"}
+                    except DownloadVerificationError:
+                        raise
+                    except Exception as e:  # noqa: BLE001
+                        if cleanup_partial:
+                            self._remove_local_partial(part, meta, part_id)
+                        if isinstance(e, TransportError):
+                            raise
+                        raise TransportError(f"write local download failed: {e}") from e
+
+            part_fd: Optional[int] = None
+            part_id = None
+            start = 0
+            mode = "r+b"
+            if resume and os.path.lexists(part) and self._read_part_meta(meta) == identity:
+                opened = self._open_existing_part(part)
+                if opened is not None:
+                    part_fd, size, part_id = opened
+                    if size <= total:
+                        start = size
+                        mode = "ab"
+                    else:
+                        os.close(part_fd)
+                        part_fd = None
+            if part_fd is None:
+                self._remove_local_partial(part, meta)
+                part_fd, part_id = self._create_secure_part(part)
+                self._write_part_meta(parent, meta, identity)
+                start = 0
+                mode = "r+b"
+            resumed_from = start
+            try:
+                if progress is not None:
+                    try:
+                        progress(start, total)
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    f = os.fdopen(part_fd, mode)
+                except Exception:
+                    os.close(part_fd)
+                    part_fd = None
+                    raise
+                part_fd = None  # now owned by f
+                with f:
+                    f.truncate(start)
+                    f.seek(start)
+                    done = start
+                    while done < total:
+                        length = min(chunk_size, total - done)
+                        chunk = self.read_remote_chunk(remote_path, done, length, timeout=timeout)
+                        if not chunk:
+                            raise TransportError(
+                                f"short read from remote file at offset {done}/{total}")
+                        if done + len(chunk) > total:
+                            chunk = chunk[:total - done]
+                        f.write(chunk)
+                        done += len(chunk)
+                        if progress is not None:
+                            try:
+                                progress(done, total)
+                            except Exception:  # noqa: BLE001
+                                pass
+                    f.flush()
+                    os.fsync(f.fileno())
+                got = self._hash_part(part, part_id)
+                if want and got != want:
+                    self._remove_local_partial(part, meta, part_id)
+                    if resumed_from > 0 and attempts < max_attempts:
+                        continue  # stale/corrupt partial: restart once from zero
+                    raise DownloadVerificationError(
+                        f"download verification failed: SHA-256 {got} does not match expected "
+                        f"{want}", sha256=got, expected=want, bytes=total)
+                if not self._part_identity_matches(part, part_id):
+                    raise TransportError("partial file changed during download")
+                os.replace(part, local_path)
+                try:
+                    os.unlink(meta)
+                except OSError:
+                    pass
+                return {"ok": True, "bytes": total, "sha256": got, "verified": bool(want),
+                        "resumed": resumed_from > 0, "resumed_from": resumed_from,
+                        "attempts": attempts, "channel": "chunked"}
+            except DownloadVerificationError:
+                if part_fd is not None:
+                    os.close(part_fd)
+                raise
+            except Exception:
+                if part_fd is not None:
+                    os.close(part_fd)
+                if cleanup_partial:
+                    self._remove_local_partial(part, meta, part_id)
+                raise
 
     def download(self, remote_path: str, timeout: int = 300) -> bytes:
         """Default download: base64-encode on the box, decode locally."""
@@ -311,9 +788,11 @@ class WinRMTransport(Transport):
         cert_validation: str = "ignore",
         ssh_host_key_policy: str = "auto",
         console_encoding: str = "",
+        proxy: Optional[str] = "legacy_requests",
     ) -> None:
         self.host = host
         self._console_encoding = console_encoding
+        self._remote_encoding: Optional[str] = None  # lazily detected OEM codec ("" = none)
         self._use_ssl = use_ssl
         self.port = port or (5986 if use_ssl else 5985)
         proto = "https" if use_ssl else "http"
@@ -321,6 +800,9 @@ class WinRMTransport(Transport):
         self._user = f"{domain}\\{username}" if domain else username
         self._password = password
         self._auth = auth
+        # pywinrm's proxy argument: "legacy_requests" (default/env), a URL, or None
+        # (direct/no proxy). Resolved by winrdp_mcp.proxy from the host's proxy field.
+        self._proxy = proxy
         self._cert_validation = cert_validation
         self._ssh_host_key_policy = ssh_host_key_policy
         self._fchan = None  # lazy fast file channel: None=untried, False=none, else (kind,obj)
@@ -344,8 +826,10 @@ class WinRMTransport(Transport):
             server_cert_validation=self._cert_validation,
             operation_timeout_sec=WINRM_OP_TIMEOUT,
             read_timeout_sec=WINRM_READ_TIMEOUT,
+            proxy=self._proxy,
         )
-        _log.debug("winrm session -> %s (%s auth)", self._endpoint, self._auth)
+        _log.debug("winrm session -> %s (%s auth, proxy=%s)",
+                   self._endpoint, self._auth, proxy_mod.redact_proxy_url(self._proxy))
 
     @staticmethod
     def _is_recoverable(exc: Exception) -> bool:
@@ -396,6 +880,31 @@ class WinRMTransport(Transport):
             self._connect()
             return fn()  # a second failure propagates
 
+    def _fallback_encoding(self) -> str:
+        """Detect the remote Windows OEM code page once, lazily, only if non-UTF-8 output
+        actually needs decoding — avoids an extra WSMan round-trip on every normal call."""
+        if self._remote_encoding is not None:
+            return self._remote_encoding
+        enc = ""
+        try:
+            with self._oplock:
+                self._apply_timeout(15)
+                r = self._run(
+                    lambda: self._session.run_ps(
+                        "[Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage"),
+                    idempotent=True,
+                )
+            for tok in r.std_out.decode("ascii", "ignore").split():
+                if tok.isdigit():
+                    enc = ps.encoding_for_codepage(int(tok))
+                    if enc == "utf-8":
+                        enc = ""
+                    break
+        except Exception:  # noqa: BLE001
+            enc = ""
+        self._remote_encoding = enc
+        return enc
+
     def _apply_timeout(self, timeout: int) -> None:
         """Best-effort: bound this call by the caller's timeout instead of only the
         construction-time default, so a wedged connection can't block for the full
@@ -426,8 +935,8 @@ class WinRMTransport(Transport):
             self._apply_timeout(timeout)
             r = self._run(lambda: self._session.run_ps(script), idempotent=idempotent)
         return ExecResult(
-            stdout=ps.decode_console(r.std_out, self._console_encoding),
-            stderr=ps.decode_console(r.std_err, self._console_encoding),
+            stdout=self._decode_output(r.std_out),
+            stderr=self._decode_output(r.std_err),
             rc=r.status_code,
         )
 
@@ -439,8 +948,8 @@ class WinRMTransport(Transport):
             self._apply_timeout(timeout)
             r = self._run(lambda: self._session.run_ps(script), idempotent=idempotent)
         return ExecResult(
-            stdout=ps.decode_console(r.std_out, self._console_encoding),
-            stderr=ps.decode_console(r.std_err, self._console_encoding),
+            stdout=self._decode_output(r.std_out),
+            stderr=self._decode_output(r.std_err),
             rc=r.status_code,
         )
 
@@ -459,8 +968,8 @@ class WinRMTransport(Transport):
                     "powershell", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", remote]),
                     idempotent=False)
                 return ExecResult(
-                    stdout=ps.decode_console(r.std_out, self._console_encoding),
-                    stderr=ps.decode_console(r.std_err, self._console_encoding),
+                    stdout=self._decode_output(r.std_out),
+                    stderr=self._decode_output(r.std_err),
                     rc=r.status_code,
                 )
             finally:
@@ -478,8 +987,8 @@ class WinRMTransport(Transport):
             self._apply_timeout(timeout)
             r = self._run(lambda: self._session.run_cmd("cmd.exe", ["/c", command]), idempotent=idempotent)
         return ExecResult(
-            stdout=ps.decode_console(r.std_out, self._console_encoding),
-            stderr=ps.decode_console(r.std_err, self._console_encoding),
+            stdout=self._decode_output(r.std_out),
+            stderr=self._decode_output(r.std_err),
             rc=r.status_code,
         )
 
@@ -635,8 +1144,7 @@ class WinRMTransport(Transport):
         with self._oplock:
             self._apply_timeout(timeout)
             out, err, rc = self._run(go, idempotent=False)
-        return ExecResult(ps.decode_console(out, self._console_encoding),
-                          ps.decode_console(err, self._console_encoding), rc)
+        return ExecResult(self._decode_output(out), self._decode_output(err), rc)
 
     def _upload_chunked_env(self, data: bytes, remote_path: str, timeout: int = 300,
                             progress=None) -> None:
@@ -647,7 +1155,7 @@ class WinRMTransport(Transport):
         default (``WINRDP_UPLOAD_ENV_CHUNK`` base64 chars, clamped to the 32 KiB env block)
         instead of 1.6 KB on the PowerShell command line.
         """
-        payload = gzip.compress(data)
+        payload = gzip.compress(data, mtime=0)
         digest = hashlib.sha256(payload).hexdigest()
         b64 = base64.b64encode(payload).decode("ascii")
         chunk_size = max(1024, min(int(config.env_int("WINRDP_UPLOAD_ENV_CHUNK", 12000)), 28000))
@@ -712,13 +1220,8 @@ class WinRMTransport(Transport):
                 except Exception:  # noqa: BLE001 — progress must never break the upload
                     pass
         self.run_ps(
-            "$ErrorActionPreference='Stop';"
-            f"$c=[Convert]::FromBase64String((Get-Content -LiteralPath {ps.ps_string(tmp)} -Raw));"
-            "$mi=New-Object System.IO.MemoryStream(,$c);"
-            "$gz=New-Object System.IO.Compression.GZipStream($mi,[System.IO.Compression.CompressionMode]::Decompress);"
-            "$mo=New-Object System.IO.MemoryStream;$gz.CopyTo($mo);$gz.Dispose();$mi.Dispose();"
-            f"[IO.File]::WriteAllBytes({ps.ps_string(remote_path)},$mo.ToArray());$mo.Dispose();"
-            f"Remove-Item -LiteralPath {ps.ps_string(tmp)},{ps.ps_string(state)} -Force",
+            _finalize_upload_script(remote_path, tmp, state,
+                                    hashlib.sha256(data).hexdigest()),
             timeout=timeout,
         ).raise_for_status("finalize upload")
 
@@ -759,6 +1262,19 @@ class WinRMTransport(Transport):
                     _log.debug("winrm %s: fast download failed (%s); base64 fallback", self.host, e)
                     self._drop_fast_channel()
             return super().download(remote_path, timeout=timeout)
+
+    def _try_fast_download(self, remote_path: str, timeout: int) -> Optional[bytes]:
+        with self._oplock:
+            ch = self._fast_channel()
+            if not ch:
+                return None
+            kind, obj = ch
+            try:
+                return obj.read(remote_path) if kind == "smb" else obj.download(remote_path, timeout)
+            except Exception as e:  # noqa: BLE001
+                _log.debug("winrm %s: fast download failed (%s); chunked fallback", self.host, e)
+                self._drop_fast_channel()
+                return None
 
     def close(self) -> None:
         # Close whichever fast channel we opened — SFTP (paramiko client + socket + thread)
@@ -932,8 +1448,8 @@ class SSHTransport(Transport):
     def _exec(self, command: str, timeout: int) -> ExecResult:
         with self._oplock:
             stdin, stdout, stderr = self._client.exec_command(command, timeout=timeout)
-            out = ps.decode_console(stdout.read(), self._console_encoding)
-            err = ps.decode_console(stderr.read(), self._console_encoding)
+            out = self._decode_output(stdout.read())
+            err = self._decode_output(stderr.read())
             rc = stdout.channel.recv_exit_status()
         return ExecResult(out, err, rc)
 
@@ -994,6 +1510,36 @@ class SSHTransport(Transport):
             finally:
                 sftp.close()
 
+    def discard_upload_state(self, remote_path: str, timeout: int = 60) -> None:
+        return None  # SFTP uploads are one-shot; no chunk temp files to clean
+
+    def _try_fast_download(self, remote_path: str, timeout: int) -> Optional[bytes]:
+        """Fetch the whole file over one SFTP session (avoids a session open per 32 KiB chunk)."""
+        return self.download(remote_path, timeout=timeout)
+
+    def remote_stat(self, remote_path: str, timeout: int = 120) -> dict:
+        path = remote_path.replace("\\", "/")
+        with self._oplock:
+            sftp = self._client.open_sftp()
+            try:
+                st = sftp.stat(path)
+            finally:
+                sftp.close()
+        return {"size": int(st.st_size or 0),
+                "mtime": int(getattr(st, "st_mtime", 0) or 0)}
+
+    def read_remote_chunk(self, remote_path: str, offset: int, length: int,
+                          timeout: int = 120) -> bytes:
+        path = remote_path.replace("\\", "/")
+        with self._oplock:
+            sftp = self._client.open_sftp()
+            try:
+                with sftp.open(path, "rb") as f:
+                    f.seek(int(offset))
+                    return f.read(int(length))
+            finally:
+                sftp.close()
+
     def probe(self) -> bool:
         if self.is_posix():
             return True
@@ -1019,6 +1565,9 @@ class LocalTransport(Transport):
         self.host = host
         self._console_encoding = console_encoding
 
+    def _fallback_encoding(self) -> str:
+        return ps.local_oem_encoding()
+
     def _powershell_exe(self) -> str:
         return "powershell.exe" if os.name == "nt" else "pwsh"
 
@@ -1033,8 +1582,8 @@ class LocalTransport(Transport):
             timeout=timeout,
         )
         return ExecResult(
-            ps.decode_console(proc.stdout, self._console_encoding),
-            ps.decode_console(proc.stderr, self._console_encoding),
+            self._decode_output(proc.stdout),
+            self._decode_output(proc.stderr),
             proc.returncode,
         )
 
@@ -1052,8 +1601,8 @@ class LocalTransport(Transport):
                 capture_output=True, timeout=timeout,
             )
             return ExecResult(
-                ps.decode_console(proc.stdout, self._console_encoding),
-                ps.decode_console(proc.stderr, self._console_encoding),
+                self._decode_output(proc.stdout),
+                self._decode_output(proc.stderr),
                 proc.returncode,
             )
         finally:
@@ -1068,8 +1617,8 @@ class LocalTransport(Transport):
         else:
             proc = subprocess.run(shlex.split(command), capture_output=True, timeout=timeout)
         return ExecResult(
-            ps.decode_console(proc.stdout, self._console_encoding),
-            ps.decode_console(proc.stderr, self._console_encoding),
+            self._decode_output(proc.stdout),
+            self._decode_output(proc.stderr),
             proc.returncode,
         )
 
@@ -1094,6 +1643,24 @@ class LocalTransport(Transport):
     def download(self, remote_path: str, timeout: int = 300) -> bytes:
         with open(remote_path, "rb") as f:
             return f.read()
+
+    def discard_upload_state(self, remote_path: str, timeout: int = 60) -> None:
+        return None  # direct file write has no chunk temp files
+
+    def _try_fast_download(self, remote_path: str, timeout: int) -> Optional[bytes]:
+        """Read the local file once instead of opening/closing it per 32 KiB chunk."""
+        return self.download(remote_path, timeout=timeout)
+
+    def remote_stat(self, remote_path: str, timeout: int = 120) -> dict:
+        st = os.stat(remote_path)
+        return {"size": int(st.st_size),
+                "mtime": int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))}
+
+    def read_remote_chunk(self, remote_path: str, offset: int, length: int,
+                          timeout: int = 120) -> bytes:
+        with open(remote_path, "rb") as f:
+            f.seek(int(offset))
+            return f.read(int(length))
 
     def probe(self) -> bool:
         return os.name == "nt"

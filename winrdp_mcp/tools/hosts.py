@@ -35,12 +35,13 @@ def register(mcp, ctx) -> None:
         tags: str = "",
         make_active: bool = True,
         expected_name: str = "",
+        proxy: str = "",
     ) -> dict:
-        """Register a box in the encrypted inventory. transport auto|winrm|ssh|local; winrm_cert_validation ignore|validate; ssh_host_key_policy auto|reject; console_encoding e.g. cp866/cp1251 if output is mojibake; tags csv; expected_name enforces COMPUTERNAME; winrm_auth ntlm|basic (or WINRDP_DEFAULT_WINRM_AUTH). make_active targets it by default."""
+        """Register a box in the encrypted inventory. transport auto|winrm|ssh|local; winrm_cert_validation ignore|validate; ssh_host_key_policy auto|reject; console_encoding e.g. cp866/cp1251 if output is mojibake; tags csv; expected_name enforces COMPUTERNAME; winrm_auth ntlm|basic|auto (or WINRDP_DEFAULT_WINRM_AUTH; auto tries NTLM then Basic fallback); proxy is optional operator-side proxy ("" = WINRDP_PROXY env/legacy env; "auto" = detect existing env or common local SOCKS5 ports such as 127.0.0.1:7897; "direct" = bypass; or an explicit URL like socks5h://127.0.0.1:7897). make_active targets it by default."""
         auth = winrm_auth or os.environ.get("WINRDP_DEFAULT_WINRM_AUTH", "") or "ntlm"
         h = Host(
             alias=alias, host=host, username=username, password=password, domain=domain,
-            transport=transport, use_ssl=use_ssl, winrm_auth=auth,
+            transport=transport, use_ssl=use_ssl, winrm_auth=auth, proxy=proxy.strip(),
             winrm_port=winrm_port, ssh_port=ssh_port, rdp_port=rdp_port,
             winrm_cert_validation=winrm_cert_validation, ssh_host_key_policy=ssh_host_key_policy,
             console_encoding=console_encoding,
@@ -131,9 +132,21 @@ def register(mcp, ctx) -> None:
 
     @mcp.tool
     def diagnose_host(host: Optional[str] = None) -> dict:
-        """Connectivity doctor: detects an intercepting proxy/VPN, lists WinRM auth schemes, tries each transport, classifies the real error, probes SSH, and returns a verdict with concrete fixes (basic auth, firewall, direct routing)."""
+        """Connectivity doctor: detects an intercepting proxy/VPN, lists WinRM auth schemes, tries direct and proxy-aware WinRM auth combinations, classifies the real error, probes SSH, and returns a verdict with concrete fixes (proxy URL, basic auth, firewall, direct routing)."""
         from ..diagnostics import diagnose
         return diagnose(ctx.resolve(host))
+
+    @mcp.tool
+    def transport_reset(host: Optional[str] = None) -> dict:
+        """Drop cached transport connection(s) and rebuild on the next call, without restarting the MCP server. Omit host to reset the active host; pass host='*' to reset every host in the inventory. Useful after changing a proxy, auth, or network route."""
+        if host == "*":
+            aliases = [h.alias for h in ctx.vault.all()]
+        else:
+            aliases = [ctx.resolve(host).alias]
+        for alias in aliases:
+            ctx.invalidate(alias)
+        return {"reset": aliases, "count": len(aliases),
+                "note": "next tool call reconnects with the current host settings"}
 
     @mcp.tool
     def provision_host(
