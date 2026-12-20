@@ -181,8 +181,16 @@ their worker and command/result queues in a fresh per-session directory under
 hardens the shared roots, per-session DACL, `O_NOFOLLOW`-style exclusive/private file
 creation); POSIX sessions use `umask 077` and `chmod 600` command files. The worker start
 directory is passed as a parameterized argument, never interpolated into script text.
+Remote Windows session workers run as **SYSTEM** (Scheduled Task principal), not as the
+connected WinRM/SSH account; `session_open`/`session_list` report `run_as` and a
+`context_warning` so this is explicit, and the docs note the USERPROFILE/HKCU/ownership
+difference. Run commands needing the configured account via `run_powershell` instead.
 `run_experiment`/`cleanup_apply` validate artifact names and task paths, canonicalize paths,
 refuse protected system locations, and `cleanup_apply` requires explicit `confirm=True`.
+Automatic `run_experiment(cleanup=True)` removes only attributed artifacts (uploaded file,
+created temp dirs, tracked process tree); before/after baseline diff additions (tasks, Run
+keys, firewall rules, services) are marked `unverified` and left for explicit confirmed
+`cleanup_apply`, preventing deletion of unrelated concurrent host changes.
 `defender_scan_file` may let Defender quarantine/delete the scanned file and is annotated
 destructive; `defender_realtime(enable=False)` makes no change without `confirm=True`.
 Resumable download partial files (`<local>.part` + `.part.json`) are created exclusively

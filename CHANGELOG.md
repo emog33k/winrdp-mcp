@@ -12,6 +12,28 @@ redacted local audit log, and output spill/compaction. 182 tools (181 across 20 
 the `batch` meta-tool); profiles: `full` 182, `dynamic` 58, `admin` 147, `rdp` 115,
 `core` 105.
 
+### Fixed (final review pass)
+- **Persistent sessions:** Windows worker idle timeout now counts from command completion
+  (a command longer than `idle_timeout` no longer makes the worker exit immediately after its
+  result); `session_open`/`session_list` now return `run_as` plus a `context_warning` stating
+  remote Windows workers run as SYSTEM via the Scheduled Task, and docs say so prominently.
+- **Diagnostics:** the direct WinRM/HTTP attempt now forces `proxy=None`/`trust_env=False` (so
+  HTTP(S)_PROXY env vars cannot make a proxied success look direct), auto-probes a local
+  SOCKS candidate when interception is detected even if the host proxy is unset, and only
+  recommends `winrm_auth='auto'` for HTTPS hosts.
+- **Dependencies:** `PySocks>=1.7.1` is now a declared dependency so `socks5h://`/`proxy="auto"`
+  works on clean installs.
+- **Compaction middleware:** oversized list-returning tool results now preserve FastMCP's
+  wrapped `{"result": [...]}` structured-content shape instead of violating the tool's
+  output schema.
+- **Downloads:** SSH/SFTP and Local transports regain a one-shot fast read (no per-32-KiB
+  SFTP session/file reopen) and chunked fallback fsyncs once per file; partial resume and
+  secure placement are unchanged.
+- **`run_experiment`:** screenshot capture errors are reported in `screenshot` without
+  aborting report/manifest/cleanup; automatic `cleanup=True` no longer deletes before/after
+  diff-derived tasks/Run keys/firewall rules/services (marked `unverified`, listed under
+  `unverified_not_applied`, removed only by explicit reviewed `cleanup_apply(confirm=True)`).
+
 ### Added
 - **Proxy-aware WinRM transport** (`proxy.py`, `Host.proxy`, `WINRDP_PROXY`): `""` keeps
   legacy pywinrm env handling, `auto` detects existing proxy env or common local SOCKS5

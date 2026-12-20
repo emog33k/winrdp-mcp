@@ -461,6 +461,11 @@ network path is not.
 - **Try `winrm_auth="auto"`:** it attempts NTLM then falls back to Basic **only over HTTPS**;
   Basic is never auto-selected over plain HTTP. Explicit `winrm_auth="ntlm"`/`"basic"` is
   respected.
+- **Diagnostics are explicit:** the "direct" attempt forces `proxy=None` (ignoring
+  HTTP(S)_PROXY/ALL_PROXY env vars) so a proxied success is never reported as direct, and
+  when interception is detected with no configured host proxy `diagnose_host` also probes an
+  auto-detected local SOCKS candidate. `PySocks` is a declared dependency, so `socks5h://`
+  URLs / `proxy="auto"` work on a clean install (e.g. `127.0.0.1:7897`).
 - **Preferred direct path:** if you control the proxy, route the box IPs DIRECT in the
   proxy/VPN; NTLM over the direct path keeps the payload encrypted.
 - **If you must use Basic:** `enable_winrm(basic=True)` / `provision_host(enable_basic=True)`
@@ -555,7 +560,8 @@ fails to connect; `safe_transfer` / `write_encoded` decode fails; a remote file 
   `$ErrorActionPreference='Stop'`. Upgrade if you see this on an older build.
 - **`file_download` / `download_file`:** verify `sha256`/`expected_size` when supplied; atomic
   writes and `.part` resume mean a failed transfer leaves the existing destination intact
-  and retries can continue from the partial file. Resumable chunks use
+  and retries can continue from the partial file. SMB/SFTP/local use a one-shot fast read
+  when no partial file exists (no per-chunk session churn); resumable chunks use
   `WINRDP_DOWNLOAD_CHUNK` (default 32768 bytes, clamped 1024..262144). If the remote file
   changed or the resumed hash mismatches, the transfer restarts once from zero; pass
   `resume=False` or `cleanup_partial=True` to discard `<local>.part`/`.part.json`. Partial
@@ -572,20 +578,28 @@ fails to connect; `safe_transfer` / `write_encoded` decode fails; a remote file 
 - **Persistent sessions:** `session_open` keeps cwd/variables/functions/modules/process env
   across `session_run` calls. Windows workers run detached as a Scheduled Task from a private
   per-session directory under the hardened `REMOTE_SECURE` root and exit after `idle_timeout`
-  (default `WINRDP_SESSION_IDLE_TIMEOUT=1800`); POSIX SSH uses an interactive shell. A
-  timeout stops the current pipeline (`status=timeout`, `rc=124`) and leaves the session
-  usable. `session_close` stops the worker tree, unregisters its task, and removes staging;
-  sessions are also closed when the server context closes. If opening fails on Windows, ensure
-  the account can create/run a scheduled task in the secure staging root; on POSIX ensure
-  your shell supports the interactive startup.
+  seconds idle counted from command completion (default `WINRDP_SESSION_IDLE_TIMEOUT=1800`).
+  **Remote Windows workers run as SYSTEM**, not as the connected WinRM/SSH account — check
+  `run_as`/`context_warning` returned by `session_open`/`session_list`; local transports run
+  as the current user. Use `run_powershell(elevated=False)` for commands that need the
+  configured account context (USERPROFILE/HKCU/ownership). POSIX SSH uses an interactive
+  shell. A timeout stops the current pipeline (`status=timeout`, `rc=124`) and leaves the
+  session usable. `session_close` stops the worker tree, unregisters its task, and removes
+  staging; sessions are also closed when the server context closes. If opening fails on
+  Windows, ensure the account can create/run a scheduled task in the secure staging root; on
+  POSIX ensure your shell supports the interactive startup.
 - **`run_experiment` reports:** `upload` with `verified:true` precedes execution; `process`
   includes `root_pid`/`exit_code`/`timed_out`/truncation; `network.tcp_outbound` lists
   connections owned by tracked PIDs; `defender.events` covers the exact `window.start`/`end`
-  (`1115/1116/1117/1006/2001/5007`) with `attribution={pids, remote_path_match}`. With
-  `cleanup=False`, revert later via `cleanup_preview(run_id=...)` then
-  `cleanup_apply(run_id=..., confirm=True)` (protected system paths are refused in
-  `refused`; already-absent items are idempotent). For broader selection use `tag=` or
-  `session=`.
+  (`1115/1116/1117/1006/2001`) with `attribution={pids, remote_path_match}`. Optional
+  screenshot failures are reported in `screenshot` without aborting the report, manifest, or
+  cleanup. `cleanup=True` automatically removes only attributed artifacts (uploaded file,
+  created temp dirs, tracked process tree); before/after diff additions (tasks/Run keys/
+  firewall/services) are marked `unverified`, listed under `unverified_not_applied`, and
+  require an explicit `cleanup_apply(run_id=..., confirm=True)` after reviewing
+  `cleanup_preview` — so unrelated concurrent host changes are not silently deleted.
+  Protected system paths are refused in `refused`; already-absent items are idempotent. For
+  broader selection use `tag=` or `session=`.
 - **Defender lab:** `defender_snapshot` gives a compact status/preferences/exclusions/
   detections/threats/events read. `defender_wait_events` polls with dedup and optional
   `threat_name`/`path`/`process` substrings; pass `since_time=experiment["window"]["start"]`

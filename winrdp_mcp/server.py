@@ -305,10 +305,19 @@ def _install_compact_middleware(mcp: FastMCP) -> None:
                 return result
             tool_name = getattr(context.message, "name", "")
             new_text, meta = compact.compact_payload(tool_name, combined, limit)
+            # Preserve the original structured-content shape: FastMCP wraps list-returning
+            # tools as {"result": [...]} per their output schema, so putting the envelope
+            # dict there directly would violate that schema.
+            orig_struct = getattr(result, "structured_content", None)
+            if (isinstance(orig_struct, dict) and set(orig_struct.keys()) == {"result"}
+                    and isinstance(orig_struct.get("result"), list)):
+                new_structured = {"result": [meta]}
+            else:
+                new_structured = meta
             try:
                 compacted = ToolResult(
                     content=[TextContent(type="text", text=new_text)],
-                    structured_content=meta,
+                    structured_content=new_structured,
                     is_error=bool(getattr(result, "is_error", False)),
                 )
                 return compacted

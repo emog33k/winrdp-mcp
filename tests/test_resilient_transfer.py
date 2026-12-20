@@ -39,6 +39,9 @@ class _FlakyLocal(LocalTransport):
         self.fail_after = fail_after
         self.reads = 0
 
+    def _try_fast_download(self, remote_path, timeout):
+        return None  # force the chunked/resume path for these tests
+
     def read_remote_chunk(self, remote_path, offset, length, timeout=120):
         if self.fail_after is not None and self.reads >= self.fail_after:
             raise OSError("simulated network drop")
@@ -77,6 +80,48 @@ def test_resumable_download_resumes_after_interruption(tmp_path, monkeypatch):
     assert not part.exists() and not meta.exists()
     assert events and events[-1] == (len(payload), len(payload))
     assert events[0][0] > 0  # started from the resumed offset
+
+
+def test_local_download_uses_one_shot_fast_path_not_chunk_loop(tmp_path):
+    payload = os.urandom(70000)  # larger than the 32 KiB chunk size
+    src = tmp_path / "remote.bin"
+    dst = tmp_path / "local.bin"
+    src.write_bytes(payload)
+
+    class _NoChunks(LocalTransport):
+        def read_remote_chunk(self, *a, **k):
+            raise AssertionError("fast path should not read chunks")
+
+    res = _NoChunks().download_to_file(str(src), str(dst),
+                                        expected_sha256=hashlib.sha256(payload).hexdigest())
+    assert res["ok"] and res["verified"] and res["channel"] == "local"
+    assert dst.read_bytes() == payload
+
+
+def test_ssh_fast_download_uses_single_sftp_session():
+    import threading
+
+    from winrdp_mcp import transports
+
+    events = []
+
+    class _FakeSFTP:
+        def getfo(self, path, buf):
+            events.append(("getfo", path))
+            buf.write(b"ssh-file-data")
+
+        def close(self):
+            events.append(("close", None))
+
+    class _FakeClient:
+        def open_sftp(self):
+            return _FakeSFTP()
+
+    t = transports.SSHTransport.__new__(transports.SSHTransport)
+    t._oplock = threading.RLock()
+    t._client = _FakeClient()
+    assert t._try_fast_download("C:\\lab\\x.bin", 30) == b"ssh-file-data"
+    assert events == [("getfo", "C:/lab/x.bin"), ("close", None)]
 
 
 def test_download_cleanup_partial_on_failure(tmp_path, monkeypatch):

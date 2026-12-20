@@ -36,6 +36,7 @@ classifiers = [
 dependencies = [
     "fastmcp>=2.11.0,<5",
     "pywinrm>=0.4.3",
+    "PySocks>=1.7.1",
     "requests>=2.31.0",
     "requests-ntlm>=1.2.0",
     "paramiko>=3.4.0",

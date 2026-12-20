@@ -92,6 +92,7 @@ def _timeout_result(timeout: int) -> dict:
 # ---------------------------------------------------------------------------
 class LocalWindowsBackend:
     kind = "powershell"
+    run_as = "current user"
 
     def __init__(self, session_id: str, base_dir, idle_timeout: int,
                  start_dir: str = "") -> None:
@@ -222,6 +223,15 @@ class LocalWindowsBackend:
 # ---------------------------------------------------------------------------
 class RemoteWindowsBackend:
     kind = "powershell"
+    # The worker is launched via a Scheduled Task with the default SYSTEM principal
+    # (elevation.run_detached). Callers must know the session runs elevated/SYSTEM rather
+    # than as the connected WinRM/SSH account (different USERPROFILE, HKCU, ownership).
+    run_as = "SYSTEM"
+    context_warning = (
+        "Windows session workers run as SYSTEM via a detached Scheduled Task, not as the "
+        "connected account (USERPROFILE/HKCU/ownership differ). Use run_powershell/"
+        "run_powershell(elevated=False) for commands that must run as the configured user."
+    )
 
     def __init__(self, transport, session_id: str, idle_timeout: int,
                  start_dir: str = "") -> None:
@@ -570,13 +580,18 @@ class SessionManager:
                 alive = bool(s.backend.is_alive()) if not s.closed else False
             except Exception:  # noqa: BLE001
                 alive = not s.closed
-        return {
+        out = {
             "session_id": s.id, "host": s.host, "shell": s.shell,
             "state": s.state if alive else "exited", "alive": bool(alive),
+            "run_as": getattr(s.backend, "run_as", ""),
             "cwd": s.cwd, "env": dict(s.env),
             "created_at": s.created_at, "last_used": s.last_used,
             "idle_timeout": s.idle_timeout,
         }
+        warning = getattr(s.backend, "context_warning", "")
+        if warning:
+            out["context_warning"] = warning
+        return out
 
     def get(self, session_id: str) -> ShellSession:
         with self._lock:

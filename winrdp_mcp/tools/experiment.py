@@ -11,7 +11,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from .. import config, ps
+from .. import config, log, ps
 from ..config import REMOTE_TMP
 from ..progress import Context, Progress
 from . import baseline, monitor, windows
@@ -271,19 +271,30 @@ def _normalize_artifacts(art: dict) -> tuple[dict, list[dict]]:
             tpath = str(t.get("path") or "\\").strip()
             if not _valid_task_path(tpath):
                 continue
-            tasks.append({"name": _clean_name(t["name"]), "path": tpath})
+            entry = {"name": _clean_name(t["name"]), "path": tpath}
+            if t.get("unverified"):
+                entry["unverified"] = True
+            tasks.append(entry)
     for f in art.get("firewall_rules") or []:
         if isinstance(f, dict) and _valid_artifact_name(f.get("name")):
-            firewall_rules.append({"name": _clean_name(f["name"])})
+            entry = {"name": _clean_name(f["name"])}
+            if f.get("unverified"):
+                entry["unverified"] = True
+            firewall_rules.append(entry)
     for s in art.get("services") or []:
         if isinstance(s, dict) and _valid_artifact_name(s.get("name"), no_sep=True):
-            services.append({"name": _clean_name(s["name"])})
+            entry = {"name": _clean_name(s["name"])}
+            if s.get("unverified"):
+                entry["unverified"] = True
+            services.append(entry)
     for k in art.get("run_keys") or []:
         if isinstance(k, dict) and k.get("location") and _valid_artifact_name(k.get("name")):
             if str(k["location"]).casefold() not in _RUN_KEY_ALLOWED:
                 continue
-            run_keys.append({"location": str(k["location"]),
-                             "name": _clean_name(k["name"])})
+            entry = {"location": str(k["location"]), "name": _clean_name(k["name"])}
+            if k.get("unverified"):
+                entry["unverified"] = True
+            run_keys.append(entry)
     for p in art.get("processes") or []:
         if not isinstance(p, dict) or p.get("pid") is None:
             continue
@@ -328,6 +339,14 @@ def _preview_for_manifests(manifests: list[dict]) -> dict:
         runs.append({"run_id": m.get("run_id"), "host": m.get("host"),
                      "tag": m.get("tag"), "created_at": m.get("created_at")})
     counts = {k: len(actions[k]) for k in actions}
+    unverified = sum(
+        1 for k in actions for item in actions[k]
+        if isinstance(item, dict) and item.get("unverified"))
+    note = "preview only — nothing was changed"
+    if unverified:
+        note += ("; entries marked unverified=true are before/after diff additions not "
+                 "attributed to the experiment — run_experiment(cleanup=True) does not "
+                 "remove them automatically; cleanup_apply(confirm=True) will")
     return {
         "ok": True,
         "dry_run": True,
@@ -335,8 +354,9 @@ def _preview_for_manifests(manifests: list[dict]) -> dict:
         "actions": actions,
         "counts": counts,
         "total": sum(counts.values()),
+        "unverified_total": unverified,
         "refused": refused,
-        "note": "preview only — nothing was changed",
+        "note": note,
     }
 
 
@@ -404,12 +424,29 @@ $result=$res
 """
 
 
-def _apply_manifest(ctx, manifest: dict) -> dict:
+def _apply_manifest(ctx, manifest: dict, *, include_unverified: bool = True) -> dict:
     norm, refused = _normalize_artifacts(manifest.get("artifacts") or {})
+    skipped = {k: 0 for k in _EMPTY_ARTIFACT_KINDS}
+    if not include_unverified:
+        # Before/after baseline diff additions may belong to unrelated concurrent activity
+        # (Windows Update, another admin). Automatic run_experiment cleanup skips them;
+        # explicit cleanup_apply(confirm=True) removes them after the operator reviews the
+        # preview.
+        for kind in ("tasks", "run_keys", "firewall_rules", "services"):
+            kept = []
+            for item in norm[kind]:
+                if item.get("unverified"):
+                    skipped[kind] += 1
+                else:
+                    kept.append(item)
+            norm[kind] = kept
     if not any(norm.values()):
         return {"run_id": manifest.get("run_id"), "host": manifest.get("host"),
                 "changed": {k: 0 for k in _EMPTY_ARTIFACT_KINDS},
-                "errors": [], "refused": refused, "note": "nothing to clean"}
+                "skipped_unverified": skipped,
+                "errors": [], "refused": refused,
+                "note": ("nothing to clean (unverified diff-derived artifacts skipped)"
+                         if any(skipped.values()) else "nothing to clean")}
     host = manifest.get("host")
     spec = {
         "files": [x["path"] for x in norm["files"]],
@@ -431,23 +468,27 @@ def _apply_manifest(ctx, manifest: dict) -> dict:
         changed[k] = sum(1 for r in rows if isinstance(r, dict) and r.get("changed"))
     out = {
         "run_id": manifest.get("run_id"), "host": host,
-        "changed": changed, "errors": data.get("errors") or [],
+        "changed": changed, "skipped_unverified": skipped,
+        "errors": data.get("errors") or [],
         "refused": refused,
         "details": {k: data.get(k) for k in _EMPTY_ARTIFACT_KINDS if data.get(k)},
     }
     return out
 
 
-def _apply_manifests(ctx, manifests: list[dict]) -> dict:
+def _apply_manifests(ctx, manifests: list[dict], *,
+                     include_unverified: bool = True) -> dict:
     per_run = []
     totals = {k: 0 for k in _EMPTY_ARTIFACT_KINDS}
+    skipped = {k: 0 for k in _EMPTY_ARTIFACT_KINDS}
     errors: list[dict] = []
     refused: list[dict] = []
     for m in manifests:
-        res = _apply_manifest(ctx, m)
+        res = _apply_manifest(ctx, m, include_unverified=include_unverified)
         per_run.append(res)
         for k in totals:
             totals[k] += int((res.get("changed") or {}).get(k) or 0)
+            skipped[k] += int((res.get("skipped_unverified") or {}).get(k) or 0)
         errors.extend(res.get("errors") or [])
         refused.extend({"run_id": m.get("run_id"), **r} for r in res.get("refused") or [])
         if res.get("note") != "nothing to clean":
@@ -465,6 +506,7 @@ def _apply_manifests(ctx, manifests: list[dict]) -> dict:
         "ok": not errors,
         "run_ids": [m.get("run_id") for m in manifests],
         "changed": totals,
+        "skipped_unverified": skipped,
         "errors": errors[:100],
         "refused": refused,
         "per_run": per_run,
@@ -736,20 +778,27 @@ def register(mcp, ctx) -> None:
             c: {k: v for k, v in sec.items() if k.endswith("_count")}
             for c, sec in changes.items() if isinstance(sec, dict) and "added_count" in sec
         }
-        # Record observed additions as cleanup artifacts.
+        # Record observed before/after diff additions as *unverified* artifacts: they may
+        # belong to unrelated concurrent host activity, so cleanup=False preview shows them
+        # and explicit cleanup_apply(confirm=True) can remove them, but run_experiment's
+        # automatic cleanup does not delete them.
         for t_item in (diff_raw.get("tasks") or {}).get("added") or []:
             if isinstance(t_item, dict) and t_item.get("name"):
                 artifacts["tasks"].append({"name": t_item["name"],
-                                           "path": t_item.get("path") or "\\"})
+                                           "path": t_item.get("path") or "\\",
+                                           "unverified": True})
         for f_item in (diff_raw.get("firewall") or {}).get("added") or []:
             if isinstance(f_item, dict) and f_item.get("name"):
-                artifacts["firewall_rules"].append({"name": f_item["name"]})
+                artifacts["firewall_rules"].append({"name": f_item["name"],
+                                                    "unverified": True})
         for s_item in (diff_raw.get("services") or {}).get("added") or []:
             if isinstance(s_item, dict) and s_item.get("name"):
-                artifacts["services"].append({"name": s_item["name"]})
+                artifacts["services"].append({"name": s_item["name"],
+                                              "unverified": True})
         for k_item in reg_diff["added"]:
             artifacts["run_keys"].append({"location": k_item["location"],
-                                          "name": k_item["name"]})
+                                          "name": k_item["name"],
+                                          "unverified": True})
 
         # ---- processes / network / files ----------------------------------------
         procs_raw = mon.get("processes") or []
@@ -813,20 +862,25 @@ def register(mcp, ctx) -> None:
                                 "tracked_pids": sorted(tracked_pids)}
 
         # ---- optional screenshot -------------------------------------------------
+        # Never let screenshot capture abort evidence reporting, manifest saving or cleanup.
         screenshot_section: Optional[dict] = None
         if include_screenshot:
-            raw, err = system_tools._capture_png(
-                ctx, host=host, session_id=session_id if as_user else None)
-            if err:
-                screenshot_section = {"ok": False, "error": err}
-            else:
-                shot_dir = config.data_dir() / "experiments" / run_id
-                shot_dir.mkdir(parents=True, exist_ok=True)
-                shot_path = shot_dir / "screenshot.png"
-                shot_path.write_bytes(raw)
-                screenshot_section = {"ok": True, "path": str(shot_path),
-                                      "bytes": len(raw),
-                                      "sha256": hashlib.sha256(raw).hexdigest()}
+            try:
+                raw, err = system_tools._capture_png(
+                    ctx, host=host, session_id=session_id if as_user else None)
+                if err:
+                    screenshot_section = {"ok": False, "error": log.redact(str(err))}
+                else:
+                    shot_dir = config.data_dir() / "experiments" / run_id
+                    shot_dir.mkdir(parents=True, exist_ok=True)
+                    shot_path = shot_dir / "screenshot.png"
+                    shot_path.write_bytes(raw)
+                    screenshot_section = {"ok": True, "path": str(shot_path),
+                                          "bytes": len(raw),
+                                          "sha256": hashlib.sha256(raw).hexdigest()}
+            except Exception as e:  # noqa: BLE001 — screenshot is optional evidence
+                screenshot_section = {"ok": False,
+                                      "error": f"{type(e).__name__}: {str(e)[:500]}"}
 
         # ---- manifest, cleanup preview/apply ------------------------------------
         manifest = {
@@ -848,13 +902,20 @@ def register(mcp, ctx) -> None:
             manifest_path = f"(save failed: {e})"
         preview = _preview_for_manifests([manifest])
         if cleanup:
-            apply_res = _apply_manifests(ctx, [manifest])
+            apply_res = _apply_manifests(ctx, [manifest], include_unverified=False)
             cleanup_section = {
-                "preview": {"counts": preview["counts"], "refused": preview["refused"]},
+                "preview": {"counts": preview["counts"], "refused": preview["refused"],
+                            "unverified_total": preview.get("unverified_total", 0)},
                 "applied": True, "changed": apply_res["changed"],
+                "unverified_not_applied": apply_res.get("skipped_unverified", {}),
                 "errors": apply_res["errors"][:50],
                 "refused": apply_res["refused"],
             }
+            if preview.get("unverified_total"):
+                cleanup_section["note"] = (
+                    "unverified diff-derived changes were not deleted automatically; review "
+                    "cleanup_preview and use cleanup_apply(run_id=..., confirm=True) if they "
+                    "belong to the experiment")
         else:
             cleanup_section = {
                 "preview": preview, "applied": False,

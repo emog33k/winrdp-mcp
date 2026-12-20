@@ -1408,7 +1408,7 @@ One-call lab execution with an evidence report and scoped artifact revert. Run m
 
 #### `run_experiment` — destructive
 Uploads `local_path` to `remote_path` with SHA-256 verification (or uses an existing `remote_path` when `local_path` is empty), launches `command`/`args` (default: `remote_path`) under monitoring, then reports:
-`upload`, `command`, `process` (root PID/PIDs, exit code, alive/exited/timed_out, duration, process tree, truncation), `network` (`tcp_outbound` connections attributed to tracked PIDs), `defender` (events `1115/1116/1117/1006/2001/5007` in the exact run window with `attribution={pids, remote_path_match}`, `attributed_count`, `tracked_pids`), `changes` (files/tasks/services/startup/registry Run keys), `files`, optional `screenshot`, `window` (`start`/`end` ISO timestamps) and `cleanup`. `cleanup=True` removes recorded artifacts; `cleanup=False` leaves them and returns `run_id` for `cleanup_preview`/`cleanup_apply`. `elevated` and `as_user` are mutually exclusive; `session_id` only with `as_user`. `tag` groups runs.
+`upload`, `command`, `process` (root PID/PIDs, exit code, alive/exited/timed_out, duration, process tree, truncation), `network` (`tcp_outbound` connections attributed to tracked PIDs), `defender` (events `1115/1116/1117/1006/2001` in the exact run window with `attribution={pids, remote_path_match}`, `attributed_count`, `tracked_pids`), `changes` (files/tasks/services/startup/registry Run keys), `files`, optional `screenshot`, `window` (`start`/`end` ISO timestamps) and `cleanup`. `cleanup=True` automatically removes attributed artifacts (uploaded file, temp dirs it created, tracked process tree) but does **not** delete before/after diff-derived tasks/Run keys/firewall rules/services (marked `unverified`; listed under `unverified_not_applied`) — review `cleanup_preview` and call `cleanup_apply(run_id=..., confirm=True)` to apply those explicitly. `cleanup=False` leaves everything and returns `run_id`. `elevated` and `as_user` are mutually exclusive; `session_id` only with `as_user`. `tag` groups runs. Screenshot capture failures are reported in `screenshot` without aborting the report/manifest/cleanup.
 
 ```python
 run_experiment(local_path: str = "", remote_path: str = "", command: str = "",
@@ -1421,14 +1421,14 @@ run_experiment(local_path: str = "", remote_path: str = "", command: str = "",
 ```
 
 #### `cleanup_preview` — read-only
-Preview artifacts an experiment created on a host (uploaded files, temp dirs, scheduled tasks, registry Run keys, firewall rules, services, processes). Select by `run_id` or by `tag`/`session`; `host` filters by alias. Never mutates the box; protected system paths are listed under `refused` instead of actions.
+Preview artifacts an experiment created on a host (uploaded files, temp dirs, scheduled tasks, registry Run keys, firewall rules, services, processes). Select by `run_id` or by `tag`/`session`; `host` filters by alias. Never mutates the box; protected system paths are listed under `refused` instead of actions. Diff-derived entries (not attributable to the tracked process/upload) carry `unverified: true` and are counted in `unverified_total`; automatic `run_experiment(cleanup=True)` skips them.
 ```python
 cleanup_preview(run_id: str = "", host: Optional[str] = None,
                 tag: str = "", session: str = "")
 ```
 
 #### `cleanup_apply` — destructive
-Apply cleanup for one run (`run_id`) or every run matching `tag`/`session`. Requires explicit `confirm=True`; without it returns `{ok:false, needs_confirmation:true, preview}` and makes no changes. Stops recorded processes (matching PID+name), unregisters added tasks, removes added firewall rules/services/Run-key values, and deletes uploaded files/temp dirs. Protected system paths are refused. Idempotent: already-cleaned items report `changed=false`.
+Apply cleanup for one run (`run_id`) or every run matching `tag`/`session`. Requires explicit `confirm=True`; without it returns `{ok:false, needs_confirmation:true, preview}` and makes no changes. Stops recorded processes (matching PID+name), unregisters added tasks, removes added firewall rules/services/Run-key values (including `unverified` diff-derived ones after explicit confirmation), and deletes uploaded files/temp dirs. Protected system paths are refused. Idempotent: already-cleaned items report `changed=false`.
 ```python
 cleanup_apply(run_id: str = "", host: Optional[str] = None,
               tag: str = "", session: str = "", confirm: bool = False)
@@ -1455,7 +1455,7 @@ run_matrix(aliases: str = "", tag: str = "", local_path: str = "",
 Keep shell state alive between calls: Windows hosts use a detached PowerShell runspace worker (survives WinRM reconnects, runs from a per-session private directory under the hardened `REMOTE_SECURE` root), POSIX SSH hosts use an interactive shell. Sessions close cleanly on `session_close` and are also cleaned when the server `Context` closes.
 
 #### `session_open` — mutating
-Open a persistent session. State (cwd, variables, functions, modules, process env) persists across `session_run` calls. `idle_timeout` seconds idle before the worker exits (0 = `WINRDP_SESSION_IDLE_TIMEOUT`, default 1800). Returns `session_id`, `host`, `shell`, `cwd`, `created_at`, `idle_timeout`.
+Open a persistent session. State (cwd, variables, functions, modules, process env) persists across `session_run` calls. `idle_timeout` seconds idle before the worker exits, measured from command completion (0 = `WINRDP_SESSION_IDLE_TIMEOUT`, default 1800). **Remote Windows workers run as SYSTEM** via a detached Scheduled Task, not as the connected WinRM/SSH account (USERPROFILE/HKCU/file ownership differ); local transports run as the current user. Returns `session_id`, `host`, `shell`, `run_as`, `context_warning` (remote Windows), `cwd`, `created_at`, `idle_timeout`.
 ```python
 session_open(host: Optional[str] = None, cwd: str = "",
              idle_timeout: int = 0)
@@ -1475,7 +1475,7 @@ session_close(session_id: str)
 ```
 
 #### `session_list` — read-only
-List open sessions with `session_id`, `host`, `shell`, state/alive, `cwd`, changed `env` (secrets masked), timestamps and `idle_timeout`.
+List open sessions with `session_id`, `host`, `shell`, state/alive, `run_as` (`SYSTEM` for remote Windows workers, `current user` for local), `context_warning`, `cwd`, changed `env` (secrets masked), timestamps and `idle_timeout`.
 ```python
 session_list()
 ```

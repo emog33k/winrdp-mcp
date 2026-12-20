@@ -9,7 +9,7 @@ import types
 import pytest
 
 from winrdp_mcp.config import REMOTE_TMP
-from winrdp_mcp.tools import baseline, experiment, monitor, windows
+from winrdp_mcp.tools import baseline, experiment, monitor, system, windows
 from winrdp_mcp.tools import files as files_tools
 
 
@@ -290,16 +290,32 @@ def test_run_experiment_full_report_and_cleanup(patched_run, tmp_path):
     assert report["changes"]["tasks"]["added"][0]["name"] == "NewTask"
     assert report["changes"]["registry"]["added"][0]["name"] == "Evil"
     assert report["files"]["new"][0]["path"] == "C:\\Lab\\drop.txt"
-    # cleanup applied and manifest saved
+    # Automatic cleanup removes only attributed artifacts (uploaded file + tracked
+    # process). Diff-derived additions are unverified and need explicit cleanup_apply.
     assert report["cleanup"]["applied"] is True
     assert report["cleanup"]["changed"]["files"] == 1
     assert remote not in ctx.t.files
+    assert 111 not in ctx.state["processes"]
+    assert report["cleanup"]["unverified_not_applied"]["tasks"] == 1
+    assert report["cleanup"]["unverified_not_applied"]["firewall_rules"] == 1
+    assert report["cleanup"]["unverified_not_applied"]["services"] == 1
+    assert report["cleanup"]["unverified_not_applied"]["run_keys"] == 1
+    assert ("NewTask", "\\") in ctx.state["tasks"]
+    assert "NewFw" in ctx.state["firewall_rules"]
+    assert "NewSvc" in ctx.state["services"]
+    assert ("HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "Evil") in ctx.state["run_keys"]
+    assert report["manifest_path"].endswith(".json")
+
+    # Preview marks diff-derived items unverified; explicit confirmed apply removes them.
+    prev = m.fns["cleanup_preview"](run_id=report["run_id"])
+    assert prev["unverified_total"] == 4
+    assert any(t.get("unverified") for t in prev["actions"]["tasks"])
+    applied = m.fns["cleanup_apply"](run_id=report["run_id"], confirm=True)
+    assert applied["ok"] is True and applied["changed"]["tasks"] == 1
     assert ("NewTask", "\\") not in ctx.state["tasks"]
     assert "NewFw" not in ctx.state["firewall_rules"]
     assert "NewSvc" not in ctx.state["services"]
-    assert 111 not in ctx.state["processes"]
     assert ("HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "Evil") not in ctx.state["run_keys"]
-    assert report["manifest_path"].endswith(".json")
 
     # cleanup_apply again is idempotent: nothing changed, no errors
     again = m.fns["cleanup_apply"](run_id=report["run_id"], confirm=True)
@@ -363,6 +379,29 @@ def test_cleanup_refuses_protected_system_paths(tmp_path, monkeypatch):
     assert ctx.last_spec["files"] == [safe]
     assert bad not in ctx.last_spec["files"]
     assert any(r["path"] == bad for r in res["refused"])
+
+
+def test_run_experiment_screenshot_failure_does_not_abort_report_manifest_or_cleanup(
+        patched_run, tmp_path, monkeypatch):
+    m, ctx, _ = patched_run
+    local = tmp_path / "sample.exe"
+    local.write_bytes(b"MZ-shot")
+    remote = "C:\\Lab\\shot.exe"
+
+    def boom(*a, **k):
+        raise RuntimeError("screenshot transport down")
+
+    monkeypatch.setattr(system, "_capture_png", boom)
+    report = m.fns["run_experiment"](
+        local_path=str(local), remote_path=remote, host="box",
+        wait_timeout=10, cleanup=True, include_screenshot=True, tag="shot",
+    )
+    assert report["ok"] is True
+    assert report["screenshot"]["ok"] is False
+    assert "screenshot transport down" in report["screenshot"]["error"]
+    assert report["manifest_path"].endswith(".json")
+    assert report["cleanup"]["applied"] is True and remote not in ctx.t.files
+    assert report["upload"]["verified"] is True
 
 
 def test_run_experiment_default_remote_path_creates_temp_dir_artifact(patched_run, tmp_path):

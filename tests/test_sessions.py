@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import os
+import time
 import types
 
 import pytest
 
 from winrdp_mcp import log
 from winrdp_mcp.context import Context
+from winrdp_mcp.sessions import RemoteWindowsBackend, SessionManager, ShellSession
 from winrdp_mcp.tools import sessions as session_tools
 from winrdp_mcp.transports import LocalTransport
 from winrdp_mcp.vault import Host
@@ -42,6 +44,7 @@ def test_local_session_preserves_cwd_vars_env_before_timeout_and_cleanup(tmp_pat
     opened = m.fns["session_open"](host="local", cwd=str(tmp_path), idle_timeout=30)
     sid = opened["session_id"]
     assert opened["shell"] == "powershell" and opened["host"] == "local"
+    assert opened["run_as"] == "current user" and "context_warning" not in opened
     assert opened["idle_timeout"] == 30 and opened["session_id"]
     try:
         r1 = m.fns["session_run"](
@@ -116,6 +119,42 @@ def test_context_close_cleans_up_open_sessions(tmp_path, monkeypatch):
         assert m.fns["session_list"]() == []
     finally:
         ctx.vault.remove("_sess_ctx")
+
+
+@needs_windows
+def test_idle_timeout_counts_from_command_completion(tmp_path, monkeypatch):
+    monkeypatch.setenv("WINRDP_HOME", str(tmp_path))
+    m = _FakeMCP()
+    session_tools.register(m, _LocalCtx())
+    opened = m.fns["session_open"](host="local", cwd=str(tmp_path), idle_timeout=1)
+    sid = opened["session_id"]
+    try:
+        # Command runs longer than idle_timeout: worker must NOT exit immediately after it.
+        r1 = m.fns["session_run"](sid, "Start-Sleep -Seconds 2; Write-Output 'slow-done'",
+                                  timeout=10)
+        assert r1["ok"] is True and "slow-done" in r1["stdout"]
+        time.sleep(0.3)
+        r2 = m.fns["session_run"](sid, "Write-Output 'still-here'", timeout=5)
+        assert r2["ok"] is True and "still-here" in r2["stdout"]
+    finally:
+        m.fns["session_close"](sid)
+
+
+def test_remote_windows_session_info_warns_system_context():
+    class _Backend:
+        run_as = RemoteWindowsBackend.run_as
+        context_warning = RemoteWindowsBackend.context_warning
+
+        def is_alive(self):
+            return True
+
+    mgr = SessionManager(ctx=None)
+    sess = ShellSession(id="s_x", host="box", shell="powershell", backend=_Backend(),
+                        created_at="t", idle_timeout=60)
+    info = mgr._info(sess)
+    assert info["run_as"] == "SYSTEM"
+    assert "SYSTEM" in info["context_warning"]
+    assert "run_powershell" in info["context_warning"]
 
 
 def test_session_validation_errors():

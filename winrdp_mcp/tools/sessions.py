@@ -22,7 +22,7 @@ def register(mcp, ctx) -> None:
     @mcp.tool
     def session_open(host: Optional[str] = None, cwd: str = "",
                      idle_timeout: int = 0) -> dict:
-        """Open a persistent PowerShell session on a box (POSIX SSH uses an interactive sh). State — cwd, variables, functions, modules and process env — persists across session_run calls. The Windows worker runs detached (Scheduled Task; survives WinRM reconnects) and exits after idle_timeout seconds idle (default WINRDP_SESSION_IDLE_TIMEOUT=1800). Returns session_id, host, shell, cwd, created_at, idle_timeout."""
+        """Open a persistent PowerShell session on a box (POSIX SSH uses an interactive sh). State — cwd, variables, functions, modules and process env — persists across session_run calls. The Windows worker runs detached (Scheduled Task; survives WinRM reconnects) and exits after idle_timeout seconds idle (default WINRDP_SESSION_IDLE_TIMEOUT=1800). IMPORTANT: remote Windows workers run as SYSTEM (the Scheduled Task principal), not the connected WinRM/SSH account — USERPROFILE, HKCU and file ownership differ; local transports run as the current user (see run_as/context_warning in the response). Returns session_id, host, shell, run_as, context_warning (remote Windows), cwd, created_at, idle_timeout."""
         try:
             return _manager(ctx).open(host=host, cwd=cwd, idle_timeout=idle_timeout)
         except Exception as e:  # noqa: BLE001
@@ -49,7 +49,7 @@ def register(mcp, ctx) -> None:
 
     @mcp.tool
     def session_list() -> list:
-        """List open persistent sessions with session_id, host, shell, state/alive, cwd, env (changed variables, secrets masked), created_at, last_used and idle_timeout."""
+        """List open persistent sessions with session_id, host, shell, state/alive, run_as (SYSTEM for remote Windows workers, current user for local), context_warning, cwd, env (changed variables, secrets masked), created_at, last_used and idle_timeout."""
         try:
             return _manager(ctx).list()
         except Exception as e:  # noqa: BLE001

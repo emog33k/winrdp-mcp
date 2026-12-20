@@ -79,8 +79,10 @@ def test_diagnose_does_not_probe_basic_over_plain_http(monkeypatch):
     tried: list[str] = []
     monkeypatch.setattr(diagnostics, "_www_authenticate", lambda *a, **k: "Basic")
     monkeypatch.setattr(diagnostics, "port_open", lambda *a, **k: False)
-    monkeypatch.setattr(diagnostics, "_try_winrm_auth", lambda h, auth, timeout=15.0: (
-        tried.append(auth) or {"auth": auth, "ok": False, "kind": "credentials-rejected"}))
+    monkeypatch.setattr(diagnostics, "_try_winrm_auth",
+                        lambda h, auth, timeout=15.0, proxy=None: (
+                            tried.append(auth) or {"auth": auth, "ok": False,
+                                                   "kind": "credentials-rejected"}))
     monkeypatch.setattr(diagnostics, "SSHTransport", _FakeSSHClass)
     h = Host(alias="a", host="box", username="u", password="p", winrm_auth="ntlm")
     diagnostics.diagnose(h)

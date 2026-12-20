@@ -160,6 +160,38 @@ def test_compact_middleware_truncates_large_result_and_spills(tmp_path, monkeypa
     assert getattr(res, "data", None) == env
 
 
+def test_compact_middleware_preserves_list_tool_structured_schema(tmp_path, monkeypatch):
+    monkeypatch.setenv("WINRDP_HOME", str(tmp_path))
+    monkeypatch.setenv("WINRDP_RESPONSE_MAX_CHARS", "100")
+    monkeypatch.setenv("WINRDP_COMPACT_PREVIEW_CHARS", "10")
+    from fastmcp import Client, FastMCP
+
+    from winrdp_mcp.server import _install_compact_middleware
+
+    mcp = FastMCP("compact-list-test")
+
+    @mcp.tool
+    def big_list(count: int = 40) -> list[dict]:
+        return [{"i": i, "text": "x" * 40} for i in range(int(count))]
+
+    _install_compact_middleware(mcp)
+
+    async def go():
+        async with Client(mcp) as c:
+            tools = await c.list_tools()
+            res = await c.call_tool("big_list", {})
+            return tools, res
+
+    tools, res = asyncio.run(go())
+    schema = next(t.outputSchema for t in tools if t.name == "big_list")
+    assert "result" in (schema.get("properties") or {})
+    env = json.loads(res.content[0].text)
+    assert env["_compact"] is True and env["tool"] == "big_list"
+    sc = getattr(res, "structured_content", None)
+    assert isinstance(sc, dict) and set(sc.keys()) == {"result"}
+    assert sc["result"] == [env]
+
+
 def test_compact_middleware_leaves_small_results_untouched(tmp_path, monkeypatch):
     monkeypatch.setenv("WINRDP_HOME", str(tmp_path))
     monkeypatch.setenv("WINRDP_RESPONSE_MAX_CHARS", "0")
@@ -242,7 +274,7 @@ def test_record_screen_base64_is_opt_in_when_image_block_unavailable(tmp_path, m
 def test_spill_redacts_json_keys_and_quoted_log_patterns(tmp_path, monkeypatch):
     monkeypatch.setenv("WINRDP_HOME", str(tmp_path))
     payload = json.dumps({
-        "user": "alice",
+        "user": "normaluser",
         "password": "JSONSECRET",
         "nested": {"token": "TOK123"},
         "note": "Authorization: Bearer ABCDEF",
@@ -257,7 +289,7 @@ def test_spill_redacts_json_keys_and_quoted_log_patterns(tmp_path, monkeypatch):
     assert "JSONSECRET" not in saved and "TOK123" not in saved and "ABCDEF" not in saved
     parsed = json.loads(saved)
     assert parsed["password"] == "***" and parsed["nested"]["token"] == "***"
-    assert parsed["user"] == "alice"
+    assert parsed["user"] == "normaluser"
 
 
 def test_binary_output_respects_opt_out(tmp_path, monkeypatch):

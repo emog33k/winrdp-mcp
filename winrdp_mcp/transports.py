@@ -709,14 +709,14 @@ class Transport:
                         if done + len(chunk) > total:
                             chunk = chunk[:total - done]
                         f.write(chunk)
-                        f.flush()
-                        os.fsync(f.fileno())
                         done += len(chunk)
                         if progress is not None:
                             try:
                                 progress(done, total)
                             except Exception:  # noqa: BLE001
                                 pass
+                    f.flush()
+                    os.fsync(f.fileno())
                 got = self._hash_part(part, part_id)
                 if want and got != want:
                     self._remove_local_partial(part, meta, part_id)
@@ -1513,6 +1513,10 @@ class SSHTransport(Transport):
     def discard_upload_state(self, remote_path: str, timeout: int = 60) -> None:
         return None  # SFTP uploads are one-shot; no chunk temp files to clean
 
+    def _try_fast_download(self, remote_path: str, timeout: int) -> Optional[bytes]:
+        """Fetch the whole file over one SFTP session (avoids a session open per 32 KiB chunk)."""
+        return self.download(remote_path, timeout=timeout)
+
     def remote_stat(self, remote_path: str, timeout: int = 120) -> dict:
         path = remote_path.replace("\\", "/")
         with self._oplock:
@@ -1642,6 +1646,10 @@ class LocalTransport(Transport):
 
     def discard_upload_state(self, remote_path: str, timeout: int = 60) -> None:
         return None  # direct file write has no chunk temp files
+
+    def _try_fast_download(self, remote_path: str, timeout: int) -> Optional[bytes]:
+        """Read the local file once instead of opening/closing it per 32 KiB chunk."""
+        return self.download(remote_path, timeout=timeout)
 
     def remote_stat(self, remote_path: str, timeout: int = 120) -> dict:
         st = os.stat(remote_path)

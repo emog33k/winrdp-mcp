@@ -160,8 +160,10 @@ def test_diagnose_auto_never_probes_basic_over_plain_http(monkeypatch):
     tried: list[str] = []
     monkeypatch.setattr(diagnostics, "_www_authenticate", lambda *a, **k: "Basic")
     monkeypatch.setattr(diagnostics, "port_open", lambda *a, **k: False)
-    monkeypatch.setattr(diagnostics, "_try_winrm_auth", lambda h, auth, timeout=15.0: (
-        tried.append(auth) or {"auth": auth, "ok": False, "kind": "credentials-rejected"}))
+    monkeypatch.setattr(diagnostics, "_try_winrm_auth",
+                        lambda h, auth, timeout=15.0, proxy=None: (
+                            tried.append(auth) or {"auth": auth, "ok": False,
+                                                   "kind": "credentials-rejected"}))
     monkeypatch.setattr(diagnostics, "SSHTransport", _FakeSSHClass)
     h = Host(alias="a", host="box", username="u", password="p", winrm_auth="auto")
     diagnostics.diagnose(h)
@@ -243,6 +245,83 @@ def test_diagnose_tests_direct_proxy_and_reports_working(monkeypatch):
                               "proxy": "socks5h://127.0.0.1:7897"}
     assert "socks5h://127.0.0.1:7897" in " ".join(rep["recommendations"])
     assert rep["proxy_candidate"] == "socks5h://127.0.0.1:7897"
+
+
+def test_direct_diagnostic_forces_proxy_none_even_with_env_proxy(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "socks5h://127.0.0.1:7897")
+    captured = {}
+
+    class FakeSession:
+        def __init__(self, endpoint, **kwargs):
+            captured.update(kwargs)
+            self.protocol = types.SimpleNamespace(
+                operation_timeout_sec=0,
+                transport=types.SimpleNamespace(read_timeout_sec=0))
+
+        def run_ps(self, script):
+            return types.SimpleNamespace(status_code=0, std_out=b"box",
+                                         std_err=b"")
+
+    mod = types.ModuleType("winrm")
+    mod.Session = FakeSession
+    monkeypatch.setitem(sys.modules, "winrm", mod)
+    h = Host(alias="a", host="10.0.0.1", username="u", password="p")
+    res = diagnostics._try_winrm_auth(h, "ntlm", proxy=None)
+    assert res["ok"] is True and res["auth"] == "ntlm"
+    assert "proxy" in captured and captured["proxy"] is None
+
+
+def test_www_authenticate_direct_disables_env_trust(monkeypatch):
+    seen = {}
+
+    class FakeSession:
+        trust_env = True
+
+        def post(self, url, **kwargs):
+            seen["trust_env"] = self.trust_env
+            seen["kwargs"] = kwargs
+            return types.SimpleNamespace(headers={"WWW-Authenticate": "Negotiate"})
+
+    fake_requests = types.ModuleType("requests")
+    fake_requests.Session = FakeSession
+    monkeypatch.setitem(sys.modules, "requests", fake_requests)
+    out = diagnostics._www_authenticate("10.0.0.1", 5985)
+    assert out == "Negotiate"
+    assert seen["trust_env"] is False and "proxies" not in seen["kwargs"]
+
+
+def test_diagnose_probes_auto_socks_candidate_when_proxy_unset(monkeypatch):
+    log_calls = []
+    for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy",
+                "https_proxy", "all_proxy", "WINRDP_PROXY"):
+        monkeypatch.delenv(var, raising=False)
+
+    def fake_try(h, auth, timeout=15.0, proxy=None):
+        log_calls.append((auth, proxy))
+        ok = auth == "ntlm" and proxy == "socks5h://127.0.0.1:7897"
+        return {"auth": auth, "ok": ok}
+
+    monkeypatch.setattr(diagnostics, "_www_authenticate", lambda *a, **k: "Negotiate")
+    monkeypatch.setattr(diagnostics, "port_open",
+                        lambda host, port, timeout=0: host == diagnostics._DEAD_IP)
+    monkeypatch.setattr(proxy_mod, "_port_open", lambda host, port, timeout=0.2: port == 7897)
+    monkeypatch.setattr(diagnostics, "_try_winrm_auth", fake_try)
+    monkeypatch.setattr(diagnostics, "SSHTransport", _FakeSSHClass)
+    h = Host(alias="a", host="10.0.0.1", username="u", password="p",
+             winrm_auth="ntlm", proxy="")
+    rep = diagnostics.diagnose(h)
+    assert rep["operator_network"] == "intercepting-proxy-or-vpn"
+    assert rep["proxy_candidate"] == "socks5h://127.0.0.1:7897"
+    assert ("ntlm", None) in log_calls
+    assert ("ntlm", "socks5h://127.0.0.1:7897") in log_calls
+    assert rep["working"] == {"transport": "winrm", "auth": "ntlm",
+                              "proxy": "socks5h://127.0.0.1:7897"}
+
+
+def test_pysocks_dependency_declared():
+    from pathlib import Path
+    text = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    assert "PySocks>=1.7.1" in text
 
 
 class _FakeSSHClass:

@@ -280,13 +280,19 @@ size/hash verification.
 - **Persistent shell sessions.** `session_open` keeps PowerShell cwd/variables/functions/modules
   (or POSIX shell state over SSH) alive across `session_run` calls; timeouts stop the current
   pipeline without killing the session, output is capped/redacted, and `session_close` cleans
-  the worker and staging directory.
+  the worker and staging directory. **Remote Windows workers run as SYSTEM** via a detached
+  Scheduled Task (not as the connected WinRM/SSH account — USERPROFILE/HKCU/ownership differ);
+  `session_open`/`session_list` report `run_as` and a `context_warning`, while local transports
+  run as the current user. Use `run_powershell(elevated=False)` for account-context commands.
 - **`run_experiment`.** One call uploads+verifies a sample (or uses a remote path), runs it
   under monitoring, and returns a report: process tree/PID/exit code, outbound TCP attribution,
   Defender events in the run window (with PID/path attribution), file/task/service/startup/
-  registry changes, optional screenshot, and cleanup preview/apply. `cleanup_preview` /
-  `cleanup_apply(confirm=True)` revert exactly what the run recorded (protected paths refused,
-  idempotent).
+  registry changes, optional screenshot, and cleanup preview/apply. `cleanup=True` automatically
+  removes only attributed artifacts (uploaded file, temp dirs it created, tracked process tree);
+  before/after diff additions (tasks/Run keys/firewall/services) are marked `unverified` and
+  left for explicit `cleanup_apply(confirm=True)` after reviewing `cleanup_preview` — so
+  unrelated concurrent host changes are not silently deleted. Preview is read-only, protected
+  paths are refused, and apply is idempotent.
 - **`run_matrix`.** Run one local file or inline script across aliases/tag with bounded
   `max_parallel`, isolated per-host timeouts, per-host status/rc/stdout/stderr/duration,
   summary and rc/stdout/stderr diff groups.

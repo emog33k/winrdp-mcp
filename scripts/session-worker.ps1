@@ -139,6 +139,9 @@ try {
       try { Write-JsonFile $outPath ([pscustomobject]$res) } catch {}
       try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue } catch {}
       try { Remove-Item -LiteralPath (Join-Path $cmdDir ($id + '.cancel')) -Force -ErrorAction SilentlyContinue } catch {}
+      # Idle time counts from command completion, not pickup: a command that runs longer
+      # than IdleTimeout must not make the worker exit the moment its result is written.
+      $lastActivity = Get-Date
     }
   }
 } finally {
