@@ -583,8 +583,10 @@ fails to connect; `safe_transfer` / `write_encoded` decode fails; a remote file 
   `run_as`/`context_warning` returned by `session_open`/`session_list`; local transports run
   as the current user. Use `run_powershell(elevated=False)` for commands that need the
   configured account context (USERPROFILE/HKCU/ownership). POSIX SSH uses an interactive
-  shell. A timeout stops the current pipeline (`status=timeout`, `rc=124`) and leaves the
-  session usable. `session_close` stops the worker tree, unregisters its task, and removes
+  shell with the same idle expiry; it returns duration and changed environment variables, and
+  a shell that exits mid-command is reported as a shell-exit error. A timeout stops the current pipeline (`status=timeout`, `rc=124`) and leaves the
+  session usable. An exited/idle-expired worker is reported as `status:"exited"` (and cleaned
+  up); open a new session. `session_close` stops the worker tree, unregisters its task, and removes
   staging; sessions are also closed when the server context closes. If opening fails on
   Windows, ensure the account can create/run a scheduled task in the secure staging root; on
   POSIX ensure your shell supports the interactive startup.
@@ -593,7 +595,8 @@ fails to connect; `safe_transfer` / `write_encoded` decode fails; a remote file 
   connections owned by tracked PIDs; `defender.events` covers the exact `window.start`/`end`
   (`1115/1116/1117/1006/2001`) with `attribution={pids, remote_path_match}`. Optional
   screenshot failures are reported in `screenshot` without aborting the report, manifest, or
-  cleanup. `cleanup=True` automatically removes only attributed artifacts (uploaded file,
+  cleanup; successful screenshots are saved privately under `<WINRDP_HOME>/outputs/`
+  (disabled when `WINRDP_SAVE_FULL_OUTPUT=0`). `cleanup=True` automatically removes only attributed artifacts (uploaded file,
   created temp dirs, tracked process tree); before/after diff additions (tasks/Run keys/
   firewall/services) are marked `unverified`, listed under `unverified_not_applied`, and
   require an explicit `cleanup_apply(run_id=..., confirm=True)` after reviewing
@@ -607,10 +610,14 @@ fails to connect; `safe_transfer` / `write_encoded` decode fails; a remote file 
   `MpCmdRun -Scan -ScanType 3 -File` with bounded timeout — Defender may quarantine or
   delete the file. `defender_realtime(enable=False)` requires `confirm=True`; without it the
   call returns `needs_confirmation:true` and changes nothing. Tamper Protection can block
-  disabling realtime protection.
+  disabling realtime protection. If the auxiliary event query fails in `defender_snapshot` or
+  `defender_scan_file`, the status/scan results are still returned and the error is reported
+  under `events_error` or `events.error`.
 - **Matrix runs:** `run_matrix` reports per-host `passed`/`failed`/`timeout`/`error` with
   isolated timeouts; one host's failure never aborts the rest. With `local_path`, uploads
-  are SHA-256 verified and removed after each host when `cleanup=True`.
+  are SHA-256 verified and removed after each host when `cleanup=True`; the auto-created
+  per-host parent directory is removed too, and cleanup reports `removed_upload`/`removed_dir`
+  plus `rc`/`error` if removal could not be verified.
 - **Audit tail:** `audit_log_tail(tool=..., host=..., query=...)` reads the rotated,
   redacted JSONL audit log; `audit.log` rotates at `WINRDP_AUDIT_MAX_BYTES` keeping
   `WINRDP_AUDIT_BACKUPS` backups.

@@ -179,7 +179,8 @@ exposure above applies specifically to the filtered-token fallback (SSH, non-ele
 their worker and command/result queues in a fresh per-session directory under
 `C:\ProgramData\winrdp-mcp\secure` (created after `ensure_remote_dirs(require_admin=True)`
 hardens the shared roots, per-session DACL, `O_NOFOLLOW`-style exclusive/private file
-creation); POSIX sessions use `umask 077` and `chmod 600` command files. The worker start
+creation); POSIX sessions use `umask 077`, `chmod 600` command files, and idle expiry with
+cleanup. The worker start
 directory is passed as a parameterized argument, never interpolated into script text.
 Remote Windows session workers run as **SYSTEM** (Scheduled Task principal), not as the
 connected WinRM/SSH account; `session_open`/`session_list` report `run_as` and a

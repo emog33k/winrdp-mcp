@@ -6,7 +6,7 @@ import time
 from datetime import datetime, timezone
 from typing import Optional
 
-from .. import ps
+from .. import log, ps
 from ..progress import Context, Progress
 from . import _validate as V
 
@@ -216,8 +216,7 @@ def register(mcp, ctx) -> None:
                 "needs_confirmation": True,
                 "realtime_enabled": None,
                 "error": ("disabling Defender realtime protection requires explicit "
-                          "confirmation: pass confirm=True or WINRDP_CONFIRM_DESTRUCTIVE=1; "
-                          "protection was not changed"),
+                          "confirmation: pass confirm=True; protection was not changed"),
             }
         val = "$false" if enable else "$true"  # DisableRealtimeMonitoring is inverted
         confirmed = "$true" if (not enable and confirm) else "$false"
@@ -464,7 +463,8 @@ def register(mcp, ctx) -> None:
             data = ctx.run_long_json(body, host=host, elevated=True, timeout=timeout,
                                      progress=prog.heartbeat(f"Defender scan of {path}"))
         except Exception as e:  # noqa: BLE001
-            return {"ok": False, "error": f"scan failed: {type(e).__name__}: {e}",
+            return {"ok": False,
+                    "error": log.redact(f"scan failed: {type(e).__name__}: {str(e)[:1000]}"),
                     "path": path, "window": {"start": started_at, "end": _now_iso()}}
         finished_at = _now_iso()
         if not isinstance(data, dict):
@@ -493,9 +493,12 @@ def register(mcp, ctx) -> None:
         events_section: dict = {"window": {"start": started_at, "end": finished_at}}
         matching_events: list = []
         if include_events:
-            ev = defender_events_query(
-                ctx, host, count=100, event_ids=LAB_DEFENDER_EVENT_IDS,
-                oldest_first=True, start_time=started_at, end_time=finished_at)
+            try:
+                ev = defender_events_query(
+                    ctx, host, count=100, event_ids=LAB_DEFENDER_EVENT_IDS,
+                    oldest_first=True, start_time=started_at, end_time=finished_at)
+            except Exception as e:  # noqa: BLE001 — scan results stand even if events fail
+                ev = [{"error": log.redact(f"{type(e).__name__}: {str(e)[:1000]}")}]
             if isinstance(ev, list) and ev and isinstance(ev[0], dict) \
                     and ev[0].get("error") and "event_id" not in ev[0]:
                 events_section["error"] = ev[0]["error"]
@@ -590,7 +593,8 @@ def register(mcp, ctx) -> None:
         try:
             data = ctx.exec_json(body, host=host, elevated=True, timeout=180)
         except Exception as e:  # noqa: BLE001
-            return {"ok": False, "error": f"Defender snapshot failed: {type(e).__name__}: {e}"}
+            return {"ok": False,
+                    "error": log.redact(f"Defender snapshot failed: {type(e).__name__}: {str(e)[:1000]}")}
         if not isinstance(data, dict):
             data = {"raw": data}
         out: dict = {
@@ -605,8 +609,11 @@ def register(mcp, ctx) -> None:
             "threat_count": int(data.get("threat_count") or 0),
         }
         if include_events:
-            ev = defender_events_query(
-                ctx, host, count=event_count, since_hours=since_hours, event_ids=event_ids)
+            try:
+                ev = defender_events_query(
+                    ctx, host, count=event_count, since_hours=since_hours, event_ids=event_ids)
+            except Exception as e:  # noqa: BLE001 — status results stand even if events fail
+                ev = [{"error": log.redact(f"{type(e).__name__}: {str(e)[:1000]}")}]
             if isinstance(ev, list) and ev and isinstance(ev[0], dict) \
                     and ev[0].get("error") and "event_id" not in ev[0]:
                 out["events"] = []

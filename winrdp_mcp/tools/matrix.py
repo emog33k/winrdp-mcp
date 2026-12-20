@@ -15,7 +15,7 @@ import threading
 import time
 from typing import Optional
 
-from .. import config, ps
+from .. import config, log, ps
 from ..config import REMOTE_TMP
 from ..progress import Context, Progress
 from . import files as files_tools
@@ -93,7 +93,8 @@ def _run_targets(targets: list[str], run_one, timeout: float, max_parallel: int)
             low = msg.lower()
             status = "timeout" if ("timed out" in low or "timeout" in low) else "error"
             res = {"host": alias, "ok": False, "status": status, "rc": None,
-                   "stdout": "", "stderr": "", "error": f"{type(e).__name__}: {msg[:800]}"}
+                   "stdout": "", "stderr": "",
+                   "error": log.redact(f"{type(e).__name__}: {msg[:800]}")}
         done_q.put((alias, res))
 
     while pending or active:
@@ -182,15 +183,19 @@ def register(mcp, ctx) -> None:
             res: dict = {"host": alias, "ok": False, "status": "error", "rc": None,
                          "stdout": "", "stderr": "", "duration_s": 0.0}
             uploaded_path = ""
+            auto_parent = ""
             upload_info: dict = {}
             cleanup_info: Optional[dict] = None
             t = None
             try:
                 if local_path:
                     t = ctx.transport_for(alias)
-                    rpath = remote_path or (
-                        f"{REMOTE_TMP}\\winrdp_matrix_{matrix_id}_{_safe_part(alias)}"
-                        f"\\{os.path.basename(local_path)}")
+                    if remote_path:
+                        rpath = remote_path
+                    else:
+                        auto_parent = (f"{REMOTE_TMP}\\winrdp_matrix_{matrix_id}_"
+                                       f"{_safe_part(alias)}")
+                        rpath = f"{auto_parent}\\{os.path.basename(local_path)}"
                     t.upload(data, rpath, timeout=max(60, min(300, int(timeout) + 60)))
                     uploaded_path = rpath
                     remote_sha = files_tools._remote_sha256(t, rpath)
@@ -225,7 +230,7 @@ def register(mcp, ctx) -> None:
                 msg = str(e)
                 low = msg.lower()
                 status = "timeout" if ("timed out" in low or "timeout" in low) else "error"
-                res.update({"ok": False, "status": status, "error": msg[:1000]})
+                res.update({"ok": False, "status": status, "error": log.redact(msg[:1000])})
             finally:
                 if upload_info:
                     res["upload"] = upload_info
@@ -233,13 +238,45 @@ def register(mcp, ctx) -> None:
                     try:
                         if t is None:
                             t = ctx.transport_for(alias)
-                        t.run_ps(
-                            f"Remove-Item -LiteralPath {ps.ps_string(uploaded_path)} -Force "
-                            "-ErrorAction SilentlyContinue", timeout=30)
-                        cleanup_info = {"removed_upload": True, "remote_path": uploaded_path}
+                        cleanup_script = (
+                            "$ErrorActionPreference='Stop';"
+                            f"$p={ps.ps_string(uploaded_path)};"
+                            "if(Test-Path -LiteralPath $p){"
+                            "Remove-Item -LiteralPath $p -Force};"
+                            "$fileGone=-not (Test-Path -LiteralPath $p);"
+                            "$dirGone=$true;")
+                        if auto_parent:
+                            cleanup_script += (
+                                f"$d={ps.ps_string(auto_parent)};"
+                                "if(Test-Path -LiteralPath $d){try{"
+                                "[IO.Directory]::Delete($d,$false);"
+                                "$dirGone=-not (Test-Path -LiteralPath $d)"
+                                "}catch{$dirGone=$false}};")
+                        cleanup_script += (
+                            "'WINRDP_CLEAN_FILE_GONE='+[int]$fileGone;"
+                            "'WINRDP_CLEAN_DIR_GONE='+[int]$dirGone")
+                        r = t.run_ps(cleanup_script, timeout=30)
+                        out = r.stdout or ""
+                        removed = (getattr(r, "rc", 1) == 0
+                                   and "WINRDP_CLEAN_FILE_GONE=1" in out)
+                        dir_removed = (not auto_parent
+                                       or "WINRDP_CLEAN_DIR_GONE=1" in out)
+                        cleanup_info = {"removed_upload": bool(removed),
+                                        "remote_path": uploaded_path}
+                        if auto_parent:
+                            cleanup_info["remote_dir"] = auto_parent
+                            cleanup_info["removed_dir"] = bool(dir_removed)
+                        if not removed or not dir_removed:
+                            cleanup_info["rc"] = getattr(r, "rc", None)
+                            cleanup_info["error"] = log.redact(
+                                (r.stderr or "").strip()[:500]
+                                or "cleanup could not verify removal")
                     except Exception as e:  # noqa: BLE001
                         cleanup_info = {"removed_upload": False, "remote_path": uploaded_path,
-                                        "error": f"{type(e).__name__}: {e}"}
+                                        "error": log.redact(f"{type(e).__name__}: {str(e)[:500]}")}
+                        if auto_parent:
+                            cleanup_info["remote_dir"] = auto_parent
+                            cleanup_info["removed_dir"] = False
                     res["cleanup"] = cleanup_info
                 res["duration_s"] = round(time.time() - started, 2)
             note_done(alias)

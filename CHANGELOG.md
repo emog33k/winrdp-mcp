@@ -34,6 +34,27 @@ the `batch` meta-tool); profiles: `full` 182, `dynamic` 58, `admin` 147, `rdp` 1
   diff-derived tasks/Run keys/firewall rules/services (marked `unverified`, listed under
   `unverified_not_applied`, removed only by explicit reviewed `cleanup_apply(confirm=True)`).
 
+### Fixed (minor polish pass)
+- **Experiment screenshots:** `run_experiment(include_screenshot=True)` now stores PNGs through
+  the private, capped, pruned `<data dir>/outputs/` spill store (owner-only, honoring
+  `WINRDP_SAVE_FULL_OUTPUT=0`) instead of an unmanaged `experiments/<run_id>/screenshot.png`.
+- **Remote Windows sessions:** `session_list`/`session_run` detect a worker that exited on
+  idle timeout (`closed.json`), report it as `alive:false`/`status:"exited"` and clean up its
+  task/staging directory; result/command files are deleted after each `session_run`.
+- **POSIX SSH sessions:** `idle_timeout` is now enforced (expired sessions are closed and
+  cleaned up), `duration_s` is measured, changed environment variables are returned, and a
+  closed/exited shell raises a distinct transport error instead of looking like a timeout.
+- **`run_matrix` cleanup:** verifies removal of the uploaded file and (only when
+  auto-created) its per-host parent directory, reports `removed_upload`/`removed_dir` from
+  the actual check, and includes `rc`/`error` when cleanup cannot be verified.
+- **Defender lab:** `defender_snapshot`/`defender_scan_file` keep their primary results if
+  the auxiliary event query raises (error reported under `events_error`/`events.error`);
+  `defender_realtime` confirmation text no longer claims an environment variable auto-applies.
+- **Error redaction:** exception text returned by new session, experiment, matrix, Defender
+  and transfer error paths passes through `log.redact`, so registered secrets are scrubbed.
+- **Packaging/docs:** `server.json` top-level version matches `0.3.0`; packaging metadata and
+  docs agree on 182 tools and the packaged `session-worker.ps1` path.
+
 ### Added
 - **Proxy-aware WinRM transport** (`proxy.py`, `Host.proxy`, `WINRDP_PROXY`): `""` keeps
   legacy pywinrm env handling, `auto` detects existing proxy env or common local SOCKS5

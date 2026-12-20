@@ -11,7 +11,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from .. import config, log, ps
+from .. import compact, config, log, ps
 from ..config import REMOTE_TMP
 from ..progress import Context, Progress
 from . import baseline, monitor, windows
@@ -698,7 +698,7 @@ def register(mcp, ctx) -> None:
                 t.upload(data, remote_path, timeout=300)
             except Exception as e:  # noqa: BLE001
                 return {"ok": False, "stage": "upload",
-                        "error": f"upload failed: {type(e).__name__}: {e}",
+                        "error": log.redact(f"upload failed: {type(e).__name__}: {str(e)[:1000]}"),
                         "local_path": local_path, "remote_path": remote_path}
             remote_sha = files_tools._remote_sha256(t, remote_path)
             if remote_sha.lower() != sha:
@@ -730,7 +730,8 @@ def register(mcp, ctx) -> None:
         try:
             before = _snapshot_state(ctx, host)
         except Exception as e:  # noqa: BLE001 — keep the experiment usable without a snapshot
-            before = {"baseline": {}, "registry": {}, "error": f"{type(e).__name__}: {e}"}
+            before = {"baseline": {}, "registry": {},
+                      "error": log.redact(f"{type(e).__name__}: {str(e)[:1000]}")}
 
         started_at = _utc_now()
         prog.report(20, f"launching {target_cmd} (timeout {int(wait_timeout)}s)")
@@ -753,14 +754,15 @@ def register(mcp, ctx) -> None:
             if not isinstance(mon, dict):
                 mon = {"error": f"monitor returned {type(mon).__name__}"}
         except Exception as e:  # noqa: BLE001 — report evidence/cleanup even if watch failed
-            mon = {"error": f"{type(e).__name__}: {e}"}
+            mon = {"error": log.redact(f"{type(e).__name__}: {str(e)[:1000]}")}
         finished_at = _utc_now()
 
         prog.report(60, "collecting post-run state and Defender events")
         try:
             after = _snapshot_state(ctx, host)
         except Exception as e:  # noqa: BLE001
-            after = {"baseline": {}, "registry": {}, "error": f"{type(e).__name__}: {e}"}
+            after = {"baseline": {}, "registry": {},
+                     "error": log.redact(f"{type(e).__name__}: {str(e)[:1000]}")}
 
         # ---- changes ------------------------------------------------------------
         diff_raw = baseline.compare_snapshots(
@@ -844,7 +846,7 @@ def register(mcp, ctx) -> None:
                 ctx, host, count=200, event_ids=EXPERIMENT_DEFENDER_IDS,
                 oldest_first=True, start_time=started_at, end_time=finished_at)
         except Exception as e:  # noqa: BLE001
-            dev_events = [{"error": f"{type(e).__name__}: {e}"}]
+            dev_events = [{"error": log.redact(f"{type(e).__name__}: {str(e)[:1000]}")}]
         if isinstance(dev_events, list) and dev_events and isinstance(dev_events[0], dict) \
                 and dev_events[0].get("error") and "event_id" not in dev_events[0]:
             defender_section = {"event_ids": EXPERIMENT_DEFENDER_IDS,
@@ -871,16 +873,21 @@ def register(mcp, ctx) -> None:
                 if err:
                     screenshot_section = {"ok": False, "error": log.redact(str(err))}
                 else:
-                    shot_dir = config.data_dir() / "experiments" / run_id
-                    shot_dir.mkdir(parents=True, exist_ok=True)
-                    shot_path = shot_dir / "screenshot.png"
-                    shot_path.write_bytes(raw)
-                    screenshot_section = {"ok": True, "path": str(shot_path),
-                                          "bytes": len(raw),
-                                          "sha256": hashlib.sha256(raw).hexdigest()}
+                    saved = compact.save_binary_output("experiment_screenshot", raw, suffix="png")
+                    if saved.get("saved"):
+                        screenshot_section = {"ok": True, "path": saved["path"],
+                                              "bytes": len(raw),
+                                              "sha256": hashlib.sha256(raw).hexdigest()}
+                    else:
+                        screenshot_section = {
+                            "ok": False,
+                            "error": log.redact(str(saved.get("error") or "screenshot save failed")),
+                            "bytes": len(raw),
+                            "sha256": hashlib.sha256(raw).hexdigest()}
             except Exception as e:  # noqa: BLE001 — screenshot is optional evidence
-                screenshot_section = {"ok": False,
-                                      "error": f"{type(e).__name__}: {str(e)[:500]}"}
+                screenshot_section = {
+                    "ok": False,
+                    "error": log.redact(f"{type(e).__name__}: {str(e)[:500]}")}
 
         # ---- manifest, cleanup preview/apply ------------------------------------
         manifest = {
@@ -962,7 +969,8 @@ def register(mcp, ctx) -> None:
         try:
             manifests = _load_manifests(run_id, tag, session, host_alias)
         except Exception as e:  # noqa: BLE001
-            return {"ok": False, "dry_run": True, "error": f"{type(e).__name__}: {e}"}
+            return {"ok": False, "dry_run": True,
+                    "error": log.redact(f"{type(e).__name__}: {str(e)[:1000]}")}
         return _preview_for_manifests(manifests)
 
     @mcp.tool
@@ -974,7 +982,7 @@ def register(mcp, ctx) -> None:
         try:
             manifests = _load_manifests(run_id, tag, session, host_alias)
         except Exception as e:  # noqa: BLE001
-            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            return {"ok": False, "error": log.redact(f"{type(e).__name__}: {str(e)[:1000]}")}
         if not confirm:
             prev = _preview_for_manifests(manifests)
             return {"ok": False, "needs_confirmation": True,

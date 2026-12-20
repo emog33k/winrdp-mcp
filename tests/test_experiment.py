@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import types
+from pathlib import Path
 
 import pytest
 
@@ -402,6 +404,97 @@ def test_run_experiment_screenshot_failure_does_not_abort_report_manifest_or_cle
     assert report["manifest_path"].endswith(".json")
     assert report["cleanup"]["applied"] is True and remote not in ctx.t.files
     assert report["upload"]["verified"] is True
+
+
+def test_run_experiment_screenshot_saved_privately_under_outputs(
+        patched_run, tmp_path, monkeypatch):
+    m, ctx, _ = patched_run
+    monkeypatch.setenv("WINRDP_HOME", str(tmp_path))
+    local = tmp_path / "sample.exe"
+    local.write_bytes(b"MZ-shot-ok")
+    raw_png = b"\x89PNG\r\n\x1a\nfake"
+    monkeypatch.setattr(system, "_capture_png", lambda *a, **k: (raw_png, None))
+    report = m.fns["run_experiment"](
+        local_path=str(local), remote_path="C:\\Lab\\shot.exe", host="box",
+        wait_timeout=10, cleanup=True, include_screenshot=True, tag="shotok",
+    )
+    shot = report["screenshot"]
+    assert shot["ok"] is True and shot["bytes"] == len(raw_png)
+    assert shot["sha256"] == hashlib.sha256(raw_png).hexdigest()
+    assert Path(shot["path"]).parent == tmp_path / "outputs"
+    assert Path(shot["path"]).read_bytes() == raw_png
+    assert not (tmp_path / "experiments").exists()
+    # Outputs directory is owner-only on POSIX; on Windows it is under the user's data dir.
+    if os.name == "posix":
+        assert (tmp_path / "outputs").stat().st_mode & 0o077 == 0
+
+    # Binary spill opt-out also governs experiment screenshots (no unmanaged file left).
+    monkeypatch.setenv("WINRDP_SAVE_FULL_OUTPUT", "0")
+    report2 = m.fns["run_experiment"](
+        local_path=str(local), remote_path="C:\\Lab\\shot.exe", host="box",
+        wait_timeout=10, cleanup=True, include_screenshot=True, tag="shotoff",
+    )
+    assert report2["screenshot"]["ok"] is False
+    assert "disabled" in report2["screenshot"]["error"]
+
+
+def test_run_experiment_redacts_secrets_in_screenshot_and_upload_errors(
+        patched_run, tmp_path, monkeypatch):
+    from winrdp_mcp import log
+    m, ctx, _ = patched_run
+    log.register_secret("ExperimentErrSecret")
+    local = tmp_path / "sample.exe"
+    local.write_bytes(b"MZ")
+    monkeypatch.setattr(system, "_capture_png",
+                        lambda *a, **k: (b"", "capture failed ExperimentErrSecret"))
+    report = m.fns["run_experiment"](
+        local_path=str(local), remote_path="C:\\Lab\\x.exe", host="box",
+        wait_timeout=5, cleanup=True, include_screenshot=True, tag="redactshot",
+    )
+    assert report["screenshot"]["ok"] is False
+    assert "ExperimentErrSecret" not in report["screenshot"]["error"]
+
+    def bad_upload(*a, **k):
+        raise RuntimeError("upload failed ExperimentErrSecret")
+
+    monkeypatch.setattr(ctx.t, "upload", bad_upload)
+    failed = m.fns["run_experiment"](local_path=str(local), remote_path="C:\\Lab\\y.exe",
+                                     host="box", wait_timeout=5, cleanup=True)
+    assert failed["ok"] is False and failed["stage"] == "upload"
+    assert "ExperimentErrSecret" not in failed["error"]
+
+
+def test_cleanup_apply_body_executes_real_powershell_and_is_idempotent(tmp_path):
+    if os.name != "nt":
+        pytest.skip("needs Windows PowerShell")
+    from winrdp_mcp import ps
+    from winrdp_mcp.transports import LocalTransport
+
+    target_file = tmp_path / "artifact.txt"
+    target_file.write_text("x")
+    target_dir = tmp_path / "tempdir"
+    target_dir.mkdir()
+    (target_dir / "inner.txt").write_text("y")
+    spec = {"files": [str(target_file)], "temp_dirs": [str(target_dir)],
+            "tasks": [], "run_keys": [], "firewall_rules": [], "services": [],
+            "processes": []}
+    body = ("$ErrorActionPreference='Continue';$spec=(" + ps.ps_string(
+        json.dumps(spec, ensure_ascii=False)) + " | ConvertFrom-Json);"
+        + experiment._APPLY_BODY_TAIL + ";$result=$res")
+    t = LocalTransport()
+    r1 = t.run_ps(ps.wrap_json(body), timeout=60)
+    data1 = ps.parse_json(r1.stdout)
+    assert data1["errors"] == []
+    assert data1["files"][0]["changed"] is True
+    assert data1["temp_dirs"][0]["changed"] is True
+    assert not target_file.exists() and not target_dir.exists()
+
+    r2 = t.run_ps(ps.wrap_json(body), timeout=60)
+    data2 = ps.parse_json(r2.stdout)
+    assert data2["errors"] == []
+    assert data2["files"][0]["existed"] is False and data2["files"][0]["changed"] is False
+    assert data2["temp_dirs"][0]["existed"] is False
+    assert data2["temp_dirs"][0]["changed"] is False
 
 
 def test_run_experiment_default_remote_path_creates_temp_dir_artifact(patched_run, tmp_path):

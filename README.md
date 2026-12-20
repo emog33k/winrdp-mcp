@@ -280,14 +280,19 @@ size/hash verification.
 - **Persistent shell sessions.** `session_open` keeps PowerShell cwd/variables/functions/modules
   (or POSIX shell state over SSH) alive across `session_run` calls; timeouts stop the current
   pipeline without killing the session, output is capped/redacted, and `session_close` cleans
-  the worker and staging directory. **Remote Windows workers run as SYSTEM** via a detached
+  the worker and staging directory. `idle_timeout` is enforced for both Windows and POSIX
+  sessions (measured from command completion); `session_run` reports changed env and duration,
+  and an exited/idle-expired worker is reported as `alive:false`/`status:"exited"` and cleaned
+  up. **Remote Windows workers run as SYSTEM** via a detached
   Scheduled Task (not as the connected WinRM/SSH account — USERPROFILE/HKCU/ownership differ);
   `session_open`/`session_list` report `run_as` and a `context_warning`, while local transports
   run as the current user. Use `run_powershell(elevated=False)` for account-context commands.
 - **`run_experiment`.** One call uploads+verifies a sample (or uses a remote path), runs it
   under monitoring, and returns a report: process tree/PID/exit code, outbound TCP attribution,
   Defender events in the run window (with PID/path attribution), file/task/service/startup/
-  registry changes, optional screenshot, and cleanup preview/apply. `cleanup=True` automatically
+  registry changes, optional screenshot, and cleanup preview/apply. Screenshots are saved to
+  the private `<data dir>/outputs/` store (capped/pruned, honors `WINRDP_SAVE_FULL_OUTPUT=0`).
+  `cleanup=True` automatically
   removes only attributed artifacts (uploaded file, temp dirs it created, tracked process tree);
   before/after diff additions (tasks/Run keys/firewall/services) are marked `unverified` and
   left for explicit `cleanup_apply(confirm=True)` after reviewing `cleanup_preview` — so
@@ -295,7 +300,9 @@ size/hash verification.
   paths are refused, and apply is idempotent.
 - **`run_matrix`.** Run one local file or inline script across aliases/tag with bounded
   `max_parallel`, isolated per-host timeouts, per-host status/rc/stdout/stderr/duration,
-  summary and rc/stdout/stderr diff groups.
+  summary and rc/stdout/stderr diff groups. Upload cleanup verifies removal of the uploaded
+  file and the auto-created per-host parent directory, reporting `removed_upload`/`removed_dir`
+  (and `rc`/`error` if removal cannot be verified).
 
 ### Defender security lab
 
@@ -390,7 +397,7 @@ All configuration is via environment variables (set them in the `env` block of y
 | `WINRDP_DOWNLOAD_CHUNK` | Chunk size in bytes for resumable chunked downloads (default 32768; clamped 1024..262144). |
 | `WINRDP_SESSION_IDLE_TIMEOUT` | Default idle timeout in seconds for persistent shell sessions (default 1800). |
 | `WINRDP_RESPONSE_MAX_CHARS` | Max inline text tool-result characters before automatic compaction into a preview + saved full output (default 60000; `0` disables). |
-| `WINRDP_COMPACT_PREVIEW_CHARS` | Preview characters kept in compacted responses and spilled outputs (default 4000). |
+| `WINRDP_COMPACT_PREVIEW_CHARS` | Preview characters kept in compacted oversized responses (default 4000). |
 | `WINRDP_SAVE_FULL_OUTPUT` | `0` disables saving spilled full/binary outputs to `<data dir>/outputs/` (default on). |
 | `WINRDP_OUTPUTS_MAX_FILE_BYTES` / `WINRDP_OUTPUTS_MAX_TOTAL_BYTES` / `WINRDP_OUTPUTS_MAX_FILES` / `WINRDP_OUTPUTS_MAX_AGE_DAYS` | Spilled-output retention: per-file cap (default 10 MiB), directory budget (50 MiB), file count (200), and max age (7 days; `0` disables a limit). |
 | `WINRDP_ENABLED_TOOLS` | CSV allowlist — if set, **only** these tools are registered. |

@@ -23,17 +23,32 @@ class _FakeMCP:
 class _FakeTransport:
     def __init__(self):
         self.files = {}
+        self.dirs = set()
         self.ps_calls = []
+        self.cleanup_rc = 0
 
     def upload(self, data, remote_path, timeout=300, progress=None):
         self.files[remote_path] = data
+        parent = remote_path.rsplit("\\", 1)[0]
+        if "winrdp_matrix_" in parent:
+            self.dirs.add(parent)
 
     def run_ps(self, script, timeout=120, idempotent=False):
         self.ps_calls.append(script)
-        m = re.search(r"Remove-Item -LiteralPath '([^']+)'", script)
-        if m and "Remove-Item" in script:
-            self.files.pop(m.group(1), None)
-        return types.SimpleNamespace(stdout="", stderr="", rc=0)
+        m = re.search(r"\$p='([^']+)'", script)
+        d = re.search(r"\$d='([^']+)'", script)
+        file_gone = 0
+        dir_gone = 1
+        if m:
+            if self.cleanup_rc == 0:
+                self.files.pop(m.group(1), None)
+            file_gone = int(self.cleanup_rc == 0 and m.group(1) not in self.files)
+        if d:
+            if self.cleanup_rc == 0:
+                self.dirs.discard(d.group(1))
+            dir_gone = int(d.group(1) not in self.dirs)
+        out = f"WINRDP_CLEAN_FILE_GONE={file_gone}\nWINRDP_CLEAN_DIR_GONE={dir_gone}\n"
+        return types.SimpleNamespace(stdout=out, stderr="", rc=self.cleanup_rc)
 
 
 class _FakeCtx:
@@ -87,7 +102,9 @@ def test_run_matrix_file_mode_uploads_unique_paths_and_cleans_up(monkeypatch, tm
         assert row["upload"]["remote_path"].startswith(
             "C:\\ProgramData\\winrdp-mcp\\tmp\\winrdp_matrix_")
         assert row["cleanup"]["removed_upload"] is True
+        assert row["cleanup"]["removed_dir"] is True
         assert not ctx.transports[alias].files  # uploaded file cleaned
+        assert not ctx.transports[alias].dirs  # auto-created parent dir cleaned
     paths = {rep["results"][a]["upload"]["remote_path"] for a in ("h1", "h2")}
     assert len(paths) == 2  # unique per host
     assert rep["diff"]["identical_stdout"] is True
@@ -137,6 +154,51 @@ def test_run_matrix_isolates_host_timeout_and_errors(monkeypatch):
     assert rep2["results"]["boom"]["status"] == "error"
     assert "connection exploded" in rep2["results"]["boom"]["error"]
     assert rep2["results"]["h1"]["status"] == "passed"
+
+
+def test_run_matrix_cleanup_reports_failure_and_keeps_explicit_remote_parent(
+        monkeypatch, tmp_path):
+    monkeypatch.setattr(matrix, "_HOST_GRACE", 0.1)
+    monkeypatch.setattr(files_tools, "_remote_sha256",
+                        lambda t, p: hashlib.sha256(t.files[p]).hexdigest().upper())
+    local = tmp_path / "probe.exe"
+    local.write_bytes(b"MZ")
+    ctx = _FakeCtx(["h1", "h2"])
+    m = _FakeMCP()
+    matrix.register(m, ctx)
+    ctx.transports["h1"].cleanup_rc = 1  # removal cannot be verified
+    rep = m.fns["run_matrix"](aliases="h1,h2", local_path=str(local), timeout=5,
+                              max_parallel=2, cleanup=True)
+    bad = rep["results"]["h1"]["cleanup"]
+    assert bad["removed_upload"] is False and bad["removed_dir"] is False
+    assert bad["rc"] == 1 and bad["error"]
+    assert ctx.transports["h1"].files  # still present on host
+
+    # Explicit remote_path: never delete the user's parent directory.
+    explicit = "C:\\Users\\Public\\myprobe.exe"
+    rep2 = m.fns["run_matrix"](aliases="h2", local_path=str(local),
+                               remote_path=explicit, timeout=5, max_parallel=1,
+                               cleanup=True)
+    clean = rep2["results"]["h2"]["cleanup"]
+    assert clean["removed_upload"] is True and "remote_dir" not in clean
+    assert "myprobe" not in " ".join(ctx.transports["h2"].files)
+
+
+def test_run_matrix_error_redacts_registered_secret(monkeypatch):
+    from winrdp_mcp import log
+    log.register_secret("MatrixErrSecret")
+    monkeypatch.setattr(matrix, "_HOST_GRACE", 0.1)
+    ctx = _FakeCtx(["h1"])
+
+    def boom(*a, **k):
+        raise RuntimeError("host failed: MatrixErrSecret")
+
+    ctx.exec_ps = boom
+    m = _FakeMCP()
+    matrix.register(m, ctx)
+    rep = m.fns["run_matrix"](aliases="h1", script="x", timeout=5)
+    err = rep["results"]["h1"]["error"]
+    assert "host failed" in err and "MatrixErrSecret" not in err
 
 
 def test_run_matrix_validation():

@@ -221,6 +221,25 @@ def test_download_max_bytes_refusal_does_not_create_destination(tmp_path):
     assert not (tmp_path / "local.bin.part").exists()
 
 
+def test_file_download_error_redacts_registered_secret():
+    from winrdp_mcp import log
+    log.register_secret("FileDownloadSecret")
+
+    class _BoomTransport:
+        def remote_stat(self, *a, **k):
+            raise RuntimeError("stat failed: FileDownloadSecret")
+
+    class _Ctx:
+        def transport_for(self, host=None):
+            return _BoomTransport()
+
+    m = _FakeMCP()
+    files.register(m, _Ctx())
+    r = m.fns["file_download"]("C:\\x.bin", "C:\\local.bin")
+    assert r["ok"] is False and "stat remote file failed" in r["error"]
+    assert "FileDownloadSecret" not in r["error"]
+
+
 @needs_windows
 def test_file_download_tool_size_guard(tmp_path):
     ctx = Context()

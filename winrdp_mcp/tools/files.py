@@ -12,7 +12,7 @@ import tempfile
 import time
 from typing import Optional
 
-from .. import config, localscan, ps, transfer
+from .. import config, localscan, log, ps, transfer
 from ..config import REMOTE_TMP
 from ..localscan import MB
 from ..models import ExecResult
@@ -397,7 +397,7 @@ def _http_upload(ctx, host, t, local_path: str, remote_path: str, data: bytes,
         return out
     except Exception as e:  # noqa: BLE001 — caller decides whether to fall back
         return {"ok": False, "channel": "http", "remote_path": remote_path,
-                "error": f"HTTP transfer failed: {type(e).__name__}: {e}"}
+                "error": log.redact(f"HTTP transfer failed: {type(e).__name__}: {str(e)[:1000]}")}
     finally:
         if gz_path:
             try:
@@ -559,7 +559,8 @@ def register(mcp, ctx) -> None:
                         raise
                     up = {"ok": True, "channel": fast_kind if channel == "auto" else channel}
             except Exception as e:  # noqa: BLE001
-                return {"ok": False, "error": f"safe_transfer upload failed: {type(e).__name__}: {e}",
+                return {"ok": False,
+                        "error": log.redact(f"safe_transfer upload failed: {type(e).__name__}: {str(e)[:1000]}"),
                         "local_path": local_path}
             if isinstance(up, dict) and not up.get("ok"):
                 return up
@@ -707,7 +708,7 @@ def register(mcp, ctx) -> None:
         try:
             t.upload(enc_bytes, target, timeout=timeout)
         except Exception as e:  # noqa: BLE001
-            return {"ok": False, "error": f"upload encoded blob failed: {type(e).__name__}: {e}"}
+            return {"ok": False, "error": log.redact(f"upload encoded blob failed: {type(e).__name__}: {str(e)[:1000]}")}
         out: dict = {
             "ok": True, "path": target, "bytes": len(data), "encoded_bytes": len(enc_bytes),
             "encoding": meta["encoding"], "key": meta["key"], "sha256": sha,
@@ -762,7 +763,7 @@ def register(mcp, ctx) -> None:
         try:
             st = t.remote_stat(remote_path, timeout=min(timeout, 120))
         except Exception as e:  # noqa: BLE001
-            return {"ok": False, "error": f"stat remote file failed: {type(e).__name__}: {e}"}
+            return {"ok": False, "error": log.redact(f"stat remote file failed: {type(e).__name__}: {str(e)[:1000]}")}
         total = int(st.get("size", 0))
         channel = t.file_channel()
         limit_mb = _size_limit_mb(channel, max_mb)
@@ -782,10 +783,10 @@ def register(mcp, ctx) -> None:
                     done, f"downloaded {done}/{tot} bytes", total=tot),
             )
         except DownloadVerificationError as e:
-            return {"ok": False, "error": str(e), "bytes": e.bytes,
+            return {"ok": False, "error": log.redact(str(e)), "bytes": e.bytes,
                     "sha256": e.sha256, "expected_sha256": e.expected}
         except TransportError as e:
-            out = {"ok": False, "error": str(e)}
+            out = {"ok": False, "error": log.redact(str(e))}
             part = local_path + ".part"
             if os.path.exists(part):
                 out["partial_path"] = part
@@ -793,7 +794,7 @@ def register(mcp, ctx) -> None:
                 out["hint"] = "re-run file_download with resume=True to continue, or cleanup_partial=True to discard"
             return out
         except Exception as e:  # noqa: BLE001
-            return {"ok": False, "error": f"download failed: {type(e).__name__}: {e}"}
+            return {"ok": False, "error": log.redact(f"download failed: {type(e).__name__}: {str(e)[:1000]}")}
         secs = max(time.time() - started, 0.001)
         nbytes = int(meta.get("bytes", total))
         return {"ok": True, "local_path": local_path, "bytes": nbytes,

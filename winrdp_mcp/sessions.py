@@ -240,6 +240,9 @@ class RemoteWindowsBackend:
         self.marker = ""
         self.initial_cwd = start_dir or ""
         self._closed = False
+        self._dead = False
+        self._dead_reason = ""
+        self._cleaned = False
         # Harden the shared staging roots BEFORE creating/uploading anything, then create a
         # fresh per-session directory under the SYSTEM/Administrators-only secure root and
         # lock its DACL itself. The worker runs as SYSTEM via a scheduled task, so an
@@ -323,6 +326,8 @@ class RemoteWindowsBackend:
                              "may be blocked; check task status/admin rights)")
 
     def send(self, cid: str, spec: dict, timeout: int) -> dict:
+        if self._closed or self._dead:
+            raise TransportError(self._dead_reason or "session worker is no longer running")
         cmd_dir = f"{self.base}\\cmd"
         tmp = f"{cmd_dir}\\{cid}.tmp"
         dst = f"{cmd_dir}\\{cid}.json"
@@ -353,12 +358,20 @@ class RemoteWindowsBackend:
                     raw = base64.b64decode(line[len("WINRDP_RESULT:"):].strip())
                     data = json.loads(raw.decode("utf-8"))
                     if isinstance(data, dict):
+                        try:
+                            self.t.run_ps(
+                                f"Remove-Item -LiteralPath {ps.ps_string(out_path)},"
+                                f"{ps.ps_string(dst)} -Force -ErrorAction SilentlyContinue",
+                                timeout=15, idempotent=True)
+                        except Exception:  # noqa: BLE001 — result already read
+                            pass
                         return _result_payload(data, timeout)
                 if line.startswith("WINRDP_CLOSED:"):
                     raw = base64.b64decode(line[len("WINRDP_CLOSED:"):].strip())
-                    raise TransportError(
-                        "session worker is no longer running: "
-                        + raw.decode("utf-8", "replace")[:300])
+                    reason = ("session worker is no longer running: "
+                              + raw.decode("utf-8", "replace")[:300])
+                    self._mark_dead(reason)
+                    raise TransportError(reason)
             time.sleep(_REMOTE_POLL)
         try:
             self.t.run_ps(
@@ -369,10 +382,34 @@ class RemoteWindowsBackend:
         return _timeout_result(timeout)
 
     def is_alive(self) -> bool:
-        return not self._closed
+        if self._closed or self._dead:
+            return False
+        try:
+            closed = self._read_remote_b64(f"{self.base}\\closed.json")
+        except Exception:  # noqa: BLE001 — transient transport failure is not proof of exit
+            return True
+        if closed is not None:
+            self._mark_dead("session worker is no longer running: "
+                            + closed.decode("utf-8", "replace")[:300])
+            return False
+        return True
+
+    def _mark_dead(self, reason: str) -> None:
+        if self._dead:
+            return
+        self._dead = True
+        self._dead_reason = reason
+        _log.debug("remote session %s dead: %s", self.base, reason)
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001
+            pass
 
     def close(self) -> None:
         self._closed = True
+        if self._cleaned:
+            return
+        self._cleaned = True
         try:
             stop_path = self.base + "\\stop"
             self.t.run_ps(
@@ -411,6 +448,11 @@ class PosixSSHBackend:
         self.id = session_id
         self.base = f"/tmp/winrdp_sess_{session_id}"
         self.initial_cwd = start_dir or ""
+        self.idle_timeout = int(idle_timeout or 0)
+        self._last_activity = time.monotonic()
+        self._closed = False
+        self._dead = False
+        self._dead_reason = ""
         client = getattr(transport, "_client", None)
         if client is None:
             raise TransportError("SSH transport does not expose a client for an interactive shell")
@@ -434,10 +476,11 @@ class PosixSSHBackend:
             cmd += f"cd {shlex.quote(start_dir)} 2>/dev/null || true; "
         cmd += "printf 'WINRDP_READY_%s\\n' " + shlex.quote(session_id) + "\n"
         self.chan.send(cmd)
-        got = self._read_until(marker, 10.0)
+        got, ended = self._read_until(marker, 10.0)
         if marker not in got:
             self.close()
-            raise TransportError("interactive POSIX shell did not become ready in time")
+            raise TransportError("interactive POSIX shell did not become ready in time"
+                                 + (" (channel closed)" if ended else ""))
 
     def _drain(self, wait: float) -> None:
         deadline = time.time() + wait
@@ -449,7 +492,19 @@ class PosixSSHBackend:
             except Exception:  # noqa: BLE001 — socket timeout/closed
                 pass
 
-    def _read_until(self, marker: str, timeout: float) -> str:
+    def _chan_dead(self) -> bool:
+        if getattr(self.chan, "closed", False):
+            return True
+        try:
+            return bool(getattr(self.chan, "exit_status_ready", lambda: False)())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _idle_expired(self) -> bool:
+        return (self.idle_timeout > 0
+                and (time.monotonic() - self._last_activity) >= self.idle_timeout)
+
+    def _read_until(self, marker: str, timeout: float) -> tuple[str, bool]:
         deadline = time.time() + timeout
         buf = ""
         while time.time() < deadline:
@@ -457,29 +512,38 @@ class PosixSSHBackend:
                 data = self.chan.recv(65535)
             except Exception:  # noqa: BLE001 — timeout poll
                 if marker in buf:
-                    return buf
+                    return buf, False
                 if getattr(self.chan, "closed", False):
-                    break
+                    return buf, True
                 continue
             if not data:
                 if marker in buf:
-                    break
-                if getattr(self.chan, "exit_status_ready", lambda: False)():
-                    break
+                    return buf, False
+                if self._chan_dead():
+                    return buf, True
                 time.sleep(0.05)
                 continue
             buf += data.decode("utf-8", "replace")
             if marker in buf:
-                return buf
-        return buf
+                return buf, False
+        return buf, False
 
     def send(self, cid: str, spec: dict, timeout: int) -> dict:
+        if self._closed or self._dead:
+            raise TransportError(self._dead_reason or "POSIX session shell is no longer running")
+        if self._idle_expired():
+            self._dead = True
+            self._dead_reason = "POSIX session idle timeout expired"
+            self.close()
+            raise TransportError(self._dead_reason)
         script = str(spec.get("script") or "")
         cmd_path = f"{self.base}/cmd/{cid}.sh"
         out_path = f"{self.base}/out/{cid}.out"
         err_path = f"{self.base}/out/{cid}.err"
         rc_path = f"{self.base}/out/{cid}.rc"
         cwd_path = f"{self.base}/out/{cid}.cwd"
+        env_before_path = f"{self.base}/out/{cid}.env0"
+        env_after_path = f"{self.base}/out/{cid}.env1"
         self.t.upload(script.encode("utf-8"), cmd_path, timeout=60)
         q = shlex.quote
         try:
@@ -488,31 +552,58 @@ class PosixSSHBackend:
             pass
         marker = f"WINRDP_DONE_{cid}"
         line = (
+            f"env > {q(env_before_path)} 2>/dev/null; "
             f"{{ . {q(cmd_path)} ; }} > {q(out_path)} 2> {q(err_path)}; "
             f"echo $? > {q(rc_path)}; pwd > {q(cwd_path)}; "
+            f"env > {q(env_after_path)} 2>/dev/null; "
             f"printf 'WINRDP_DONE_%s\\n' {q(cid)}\n"
         )
-        self.chan.send(line)
-        got = self._read_until(marker, float(timeout))
+        started = time.monotonic()
+        try:
+            self.chan.send(line)
+        except Exception as e:  # noqa: BLE001
+            self._dead = True
+            self._dead_reason = f"POSIX session shell send failed: {type(e).__name__}"
+            self.close()
+            raise TransportError(self._dead_reason) from e
+        got, ended = self._read_until(marker, float(timeout))
+        files = (f"{q(cmd_path)} {q(out_path)} {q(err_path)} {q(rc_path)} "
+                 f"{q(cwd_path)} {q(env_before_path)} {q(env_after_path)}")
         if marker not in got:
+            if ended or self._chan_dead():
+                self._dead = True
+                self._dead_reason = (
+                    "POSIX session shell exited or channel closed before the command completed")
+                self.close()
+                raise TransportError(self._dead_reason)
             try:
                 self.chan.send("\x03")
             except Exception:  # noqa: BLE001
                 pass
             self._drain(0.5)
             try:
-                self.t.run_sh(
-                    f"rm -f {q(cmd_path)} {q(out_path)} {q(err_path)} {q(rc_path)} {q(cwd_path)}",
-                    timeout=30)
+                self.t.run_sh(f"rm -f {files}", timeout=30)
             except Exception:  # noqa: BLE001
                 pass
-            return _timeout_result(timeout)
+            self._last_activity = time.monotonic()
+            res = _timeout_result(timeout)
+            res["duration_s"] = round(time.monotonic() - started, 3)
+            return res
 
         def _read(path: str) -> str:
             try:
                 return self.t.run_sh(f"cat {q(path)} 2>/dev/null", timeout=30).stdout
             except Exception:  # noqa: BLE001
                 return ""
+
+        def _parse_env(text: str) -> dict[str, str]:
+            parsed: dict[str, str] = {}
+            for ln in text.splitlines():
+                if "=" in ln:
+                    k, v = ln.split("=", 1)
+                    if k and k != "_":
+                        parsed[k] = v
+            return parsed
 
         rc_raw = _read(rc_path).strip().splitlines()
         try:
@@ -522,22 +613,37 @@ class PosixSSHBackend:
         out = _read(out_path)
         err = _read(err_path)
         cwd = _read(cwd_path).strip()
+        before_env = _parse_env(_read(env_before_path))
+        after_env = _parse_env(_read(env_after_path))
+        env_delta = {k: v for k, v in after_env.items() if before_env.get(k) != v}
         try:
-            self.t.run_sh(
-                f"rm -f {q(cmd_path)} {q(out_path)} {q(err_path)} {q(rc_path)} {q(cwd_path)}",
-                timeout=30)
+            self.t.run_sh(f"rm -f {files}", timeout=30)
         except Exception:  # noqa: BLE001
             pass
+        self._last_activity = time.monotonic()
         return {
             "status": "ok" if rc == 0 else "error", "rc": rc,
-            "stdout": out, "stderr": err, "cwd": cwd, "env": {},
-            "duration_s": 0.0, "timed_out": False,
+            "stdout": out, "stderr": err, "cwd": cwd, "env": env_delta,
+            "duration_s": round(time.monotonic() - started, 3), "timed_out": False,
         }
 
     def is_alive(self) -> bool:
-        return not getattr(self.chan, "closed", False)
+        if self._closed or self._dead:
+            return False
+        if self._idle_expired():
+            self._dead = True
+            self._dead_reason = "POSIX session idle timeout expired"
+            self.close()
+            return False
+        if self._chan_dead():
+            self._dead = True
+            self._dead_reason = "POSIX session shell exited or channel closed"
+            self.close()
+            return False
+        return True
 
     def close(self) -> None:
+        self._closed = True
         try:
             self.chan.close()
         except Exception:  # noqa: BLE001
@@ -642,6 +748,16 @@ class SessionManager:
             if s.closed:
                 return {"ok": False, "session_id": s.id, "host": s.host,
                         "error": "session is closed"}
+            try:
+                alive = bool(s.backend.is_alive())
+            except Exception:  # noqa: BLE001 — let send() report the real failure
+                alive = True
+            if not alive:
+                s.state = "exited"
+                return {"ok": False, "session_id": s.id, "host": s.host,
+                        "status": "exited",
+                        "error": ("session is no longer running (worker exited or idle "
+                                  "timeout); open a new session")}
             cid = f"{s.seq:06d}"
             s.seq += 1
             started = time.time()
@@ -650,7 +766,7 @@ class SessionManager:
             except Exception as e:  # noqa: BLE001
                 s.state = "error"
                 return {"ok": False, "session_id": s.id, "host": s.host, "status": "error",
-                        "error": f"{type(e).__name__}: {str(e)[:1000]}",
+                        "error": log.redact(f"{type(e).__name__}: {str(e)[:1000]}"),
                         "duration_s": round(time.time() - started, 3)}
             raw_out = log.redact(str(res.get("stdout") or ""))
             raw_err = log.redact(str(res.get("stderr") or ""))
@@ -694,7 +810,7 @@ class SessionManager:
             try:
                 s.backend.close()
             except Exception as e:  # noqa: BLE001
-                err = f"{type(e).__name__}: {e}"
+                err = log.redact(f"{type(e).__name__}: {str(e)[:1000]}")
         out = {"session_id": session_id, "host": s.host, "closed": True}
         if err:
             out["error"] = err
@@ -708,5 +824,6 @@ class SessionManager:
             try:
                 out.append(self.close(sid))
             except Exception as e:  # noqa: BLE001
-                out.append({"session_id": sid, "closed": False, "error": str(e)})
+                out.append({"session_id": sid, "closed": False,
+                            "error": log.redact(f"{type(e).__name__}: {str(e)[:1000]}")})
         return out

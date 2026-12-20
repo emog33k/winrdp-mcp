@@ -244,6 +244,48 @@ def _ann_readonly(name: str) -> bool:
 
 
 @needs_windows
+def test_defender_realtime_error_does_not_promise_env_auto_confirm():
+    ctx = _WinCtx(exec_result={"ok": True})
+    r = _tools(ctx)["defender_realtime"](enable=False, host="box")
+    assert r["needs_confirmation"] is True
+    assert "confirm=True" in r["error"]
+    assert "WINRDP_CONFIRM_DESTRUCTIVE" not in r["error"]
+
+
+def test_defender_snapshot_and_scan_survive_event_query_exceptions(monkeypatch):
+    from winrdp_mcp import log
+    log.register_secret("DefenderLabSecret")
+
+    def boom(*a, **k):
+        raise RuntimeError("events down: DefenderLabSecret")
+
+    monkeypatch.setattr(windows, "defender_events_query", boom)
+    status_data = {"status": {"available": True, "realtime_enabled": True}}
+    snap = _tools(_WinCtx(exec_result=status_data))["defender_snapshot"](host="box")
+    assert snap["ok"] is True and snap["status"]["available"] is True
+    assert snap["events"] == []
+    assert "events down" in snap["events_error"]
+    assert "DefenderLabSecret" not in snap["events_error"]
+
+    scan_ctx = _WinCtx(long_result={"rc": 0, "output": "clean", "detections": []})
+    res = _tools(scan_ctx)["defender_scan_file"](
+        path="C:\\lab\\clean.bin", host="box", timeout=60)
+    assert res["ok"] is True and res["scan"]["clean"] is True
+    assert "events down" in res["events"]["error"]
+    assert "DefenderLabSecret" not in res["events"]["error"]
+
+    def scan_boom(*a, **k):
+        raise RuntimeError("scan secret DefenderLabSecret")
+
+    class BoomCtx(_WinCtx):
+        def run_long_json(self, *a, **k):
+            raise scan_boom()
+
+    failed = _tools(BoomCtx())["defender_scan_file"](path="C:\\x", host="box")
+    assert failed["ok"] is False and "scan failed" in failed["error"]
+    assert "DefenderLabSecret" not in failed["error"]
+
+
 def test_defender_tool_powershell_bodies_parse():
     ctx = _WinCtx(exec_result={"status": {}, "realtime": {}, "exclusions": {},
                                "detections": [], "threats": []}, long_result={"rc": 0})
