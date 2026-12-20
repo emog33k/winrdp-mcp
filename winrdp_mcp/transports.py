@@ -25,7 +25,9 @@ import json
 import os
 import shlex
 import socket
+import stat
 import subprocess
+import tempfile
 import threading
 from dataclasses import dataclass
 from typing import Optional
@@ -395,12 +397,178 @@ class Transport:
         return max(1024, min(n, 262144))
 
     @staticmethod
-    def _remove_local_partial(part: str, meta: str) -> None:
-        for p in (part, meta):
+    def _part_identity_matches(part: str, identity: tuple) -> bool:
+        try:
+            st = os.lstat(part)
+        except OSError:
+            return False
+        return (stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode)
+                and (st.st_dev, st.st_ino) == identity)
+
+    @classmethod
+    def _remove_local_partial(cls, part: str, meta: str,
+                              identity: Optional[tuple] = None) -> None:
+        if part and (identity is None or cls._part_identity_matches(part, identity)):
             try:
-                os.remove(p)
+                os.unlink(part)  # unlink never follows a symlink
             except OSError:
                 pass
+        try:
+            os.unlink(meta)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _read_part_meta(meta: str) -> Optional[dict]:
+        """Read the partial identity file without following symlinks."""
+        try:
+            lst = os.lstat(meta)
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                return None
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(meta, flags)
+            try:
+                with os.fdopen(fd, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                raise
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _write_part_meta(parent: str, meta: str, identity: dict) -> None:
+        """Best-effort atomically write identity via a private 0600 mkstemp file."""
+        fd_tmp = None
+        tmp = None
+        try:
+            fd_tmp, tmp = tempfile.mkstemp(prefix=".winrdp_part_", suffix=".json.tmp",
+                                           dir=parent)
+            try:
+                os.fchmod(fd_tmp, 0o600)
+            except (AttributeError, OSError):
+                pass
+            f = os.fdopen(fd_tmp, "w", encoding="utf-8")
+            fd_tmp = None
+            with f:
+                json.dump(identity, f, separators=(",", ":"))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, meta)  # replaces a planted symlink itself, never its target
+            tmp = None
+        except OSError:
+            pass
+        finally:
+            if fd_tmp is not None:
+                try:
+                    os.close(fd_tmp)
+                except OSError:
+                    pass
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _create_secure_part(part: str) -> tuple[int, tuple]:
+        """Create a fresh partial file exclusively (0600, O_NOFOLLOW), or fail closed."""
+        try:
+            lst = os.lstat(part)
+        except FileNotFoundError:
+            lst = None
+        if lst is not None:
+            if stat.S_ISDIR(lst.st_mode):
+                raise TransportError(f"partial path is a directory: {part}")
+            try:
+                os.unlink(part)  # removes a symlink itself, never follows it
+            except OSError as e:
+                raise TransportError(f"cannot replace stale partial file: {e}") from e
+        flags = (os.O_RDWR | os.O_CREAT | os.O_EXCL
+                 | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            fd = os.open(part, flags, 0o600)
+        except OSError as e:
+            raise TransportError(f"cannot create partial file securely: {e}") from e
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):
+                pass
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise TransportError(f"partial file is not a regular file: {part}")
+            return fd, (st.st_dev, st.st_ino)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _open_existing_part(part: str) -> Optional[tuple[int, int, str, tuple]]:
+        """Securely open an existing regular partial for resume; None = restart from zero.
+
+        Refuses symlinks/non-regular files, opens with O_NOFOLLOW, and checks the opened
+        descriptor matches the lstat identity (TOCTOU) before trusting it.
+        """
+        try:
+            lst = os.lstat(part)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+            raise TransportError(f"refusing non-regular partial file: {part}")
+        flags = os.O_RDWR | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(part, flags, 0o600)
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise TransportError(f"cannot open partial file securely: {e}") from e
+        try:
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode)
+                    or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino)
+                    or st.st_size != lst.st_size):
+                os.close(fd)
+                return None
+            try:
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):
+                pass
+            return fd, int(st.st_size), (st.st_dev, st.st_ino)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _hash_part(part: str, identity: tuple) -> str:
+        """SHA-256 of the partial via a verified O_NOFOLLOW descriptor (no path race)."""
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(part, flags)
+        except OSError as e:
+            raise TransportError(f"cannot reopen partial file securely: {e}") from e
+        try:
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode)
+                    or (st.st_dev, st.st_ino) != identity):
+                raise TransportError("partial file changed during download")
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        h = hashlib.sha256()
+        with os.fdopen(fd, "rb") as f:
+            for block in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(block)
+        return h.hexdigest()
 
     def download_to_file(self, remote_path: str, local_path: str, *, timeout: int = 300,
                          expected_sha256: str = "", resume: bool = True, progress=None,
@@ -439,10 +607,10 @@ class Transport:
                 "mtime": stat.get("mtime", 0),
             }
 
-            # Fast one-shot channel (SMB/SFTP) when no partial resume is pending. It is
-            # still verified/atomically placed; failures drop the channel and fall through
-            # to the chunked resumable path below.
-            if attempts == 1 and not (resume and os.path.exists(part)):
+            # Fast one-shot channel (SMB/SFTP) when no partial path exists at all (not even
+            # a planted symlink). It is still verified/atomically placed; failures drop the
+            # channel and fall through to the chunked resumable path below.
+            if attempts == 1 and not os.path.lexists(part):
                 try:
                     fast = self._try_fast_download(remote_path, timeout)
                 except Exception as e:  # noqa: BLE001
@@ -452,24 +620,29 @@ class Transport:
                     if max_bytes and len(fast) > max_bytes:
                         raise TransportError(
                             f"remote file is {len(fast)} bytes, above the {max_bytes} byte limit")
+                    part_id: Optional[tuple] = None
                     try:
-                        with open(part, "wb") as f:
+                        fd, part_id = self._create_secure_part(part)
+                        try:
+                            f = os.fdopen(fd, "wb")
+                        except Exception:
+                            os.close(fd)
+                            raise
+                        with f:
                             f.write(fast)
                             f.flush()
                             os.fsync(f.fileno())
                         got = hashlib.sha256(fast).hexdigest()
                         if want and got != want:
-                            self._remove_local_partial(part, meta)
+                            self._remove_local_partial(part, meta, part_id)
                             raise DownloadVerificationError(
                                 f"download verification failed: SHA-256 {got} does not match "
                                 f"expected {want}", sha256=got, expected=want, bytes=len(fast))
-                        try:
-                            os.chmod(part, 0o600)
-                        except OSError:
-                            pass
+                        if not self._part_identity_matches(part, part_id):
+                            raise TransportError("partial file changed during download")
                         os.replace(part, local_path)
                         try:
-                            os.remove(meta)
+                            os.unlink(meta)
                         except OSError:
                             pass
                         if progress is not None:
@@ -484,29 +657,31 @@ class Transport:
                         raise
                     except Exception as e:  # noqa: BLE001
                         if cleanup_partial:
-                            self._remove_local_partial(part, meta)
+                            self._remove_local_partial(part, meta, part_id)
+                        if isinstance(e, TransportError):
+                            raise
                         raise TransportError(f"write local download failed: {e}") from e
 
+            part_fd: Optional[int] = None
+            part_id = None
             start = 0
-            if resume and os.path.exists(part):
-                ok_meta = False
-                try:
-                    with open(meta, "r", encoding="utf-8") as f:
-                        ok_meta = json.load(f) == identity
-                except (OSError, ValueError):
-                    ok_meta = False
-                if ok_meta:
-                    start = os.path.getsize(part)
-                    if start > total:
-                        start = 0
-            if start == 0:
+            mode = "r+b"
+            if resume and os.path.lexists(part) and self._read_part_meta(meta) == identity:
+                opened = self._open_existing_part(part)
+                if opened is not None:
+                    part_fd, size, part_id = opened
+                    if size <= total:
+                        start = size
+                        mode = "ab"
+                    else:
+                        os.close(part_fd)
+                        part_fd = None
+            if part_fd is None:
                 self._remove_local_partial(part, meta)
-                try:
-                    with open(meta + ".tmp", "w", encoding="utf-8") as f:
-                        json.dump(identity, f, separators=(",", ":"))
-                    os.replace(meta + ".tmp", meta)
-                except OSError:
-                    pass
+                part_fd, part_id = self._create_secure_part(part)
+                self._write_part_meta(parent, meta, identity)
+                start = 0
+                mode = "r+b"
             resumed_from = start
             try:
                 if progress is not None:
@@ -514,7 +689,14 @@ class Transport:
                         progress(start, total)
                     except Exception:  # noqa: BLE001
                         pass
-                with open(part, "ab" if start else "wb") as f:
+                try:
+                    f = os.fdopen(part_fd, mode)
+                except Exception:
+                    os.close(part_fd)
+                    part_fd = None
+                    raise
+                part_fd = None  # now owned by f
+                with f:
                     f.truncate(start)
                     f.seek(start)
                     done = start
@@ -535,35 +717,33 @@ class Transport:
                                 progress(done, total)
                             except Exception:  # noqa: BLE001
                                 pass
-                h = hashlib.sha256()
-                with open(part, "rb") as f:
-                    for block in iter(lambda: f.read(1024 * 1024), b""):
-                        h.update(block)
-                got = h.hexdigest()
+                got = self._hash_part(part, part_id)
                 if want and got != want:
-                    self._remove_local_partial(part, meta)
+                    self._remove_local_partial(part, meta, part_id)
                     if resumed_from > 0 and attempts < max_attempts:
                         continue  # stale/corrupt partial: restart once from zero
                     raise DownloadVerificationError(
                         f"download verification failed: SHA-256 {got} does not match expected "
                         f"{want}", sha256=got, expected=want, bytes=total)
-                try:
-                    os.chmod(part, 0o600)
-                except OSError:
-                    pass
+                if not self._part_identity_matches(part, part_id):
+                    raise TransportError("partial file changed during download")
                 os.replace(part, local_path)
                 try:
-                    os.remove(meta)
+                    os.unlink(meta)
                 except OSError:
                     pass
                 return {"ok": True, "bytes": total, "sha256": got, "verified": bool(want),
                         "resumed": resumed_from > 0, "resumed_from": resumed_from,
                         "attempts": attempts, "channel": "chunked"}
             except DownloadVerificationError:
+                if part_fd is not None:
+                    os.close(part_fd)
                 raise
             except Exception:
+                if part_fd is not None:
+                    os.close(part_fd)
                 if cleanup_partial:
-                    self._remove_local_partial(part, meta)
+                    self._remove_local_partial(part, meta, part_id)
                 raise
 
     def download(self, remote_path: str, timeout: int = 300) -> bytes:

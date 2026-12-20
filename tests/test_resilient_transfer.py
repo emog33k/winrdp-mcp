@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import stat
 
 import pytest
 
@@ -60,6 +62,9 @@ def test_resumable_download_resumes_after_interruption(tmp_path, monkeypatch):
     meta = tmp_path / "local.bin.part.json"
     assert part.exists() and meta.exists()
     assert 0 < part.stat().st_size < len(payload)
+    if os.name == "posix":
+        assert stat.S_IMODE(os.lstat(part).st_mode) & 0o077 == 0
+        assert stat.S_IMODE(os.lstat(meta).st_mode) & 0o077 == 0
 
     events: list[tuple[int, int]] = []
     res = _FlakyLocal().download_to_file(
@@ -136,6 +141,28 @@ def test_download_restarts_when_remote_file_changed(tmp_path, monkeypatch):
     res = _FlakyLocal().download_to_file(str(src), str(dst))
     assert res["resumed"] is False and res["resumed_from"] == 0
     assert dst.read_bytes() == b"b" * 6000
+
+
+def test_download_refuses_planted_symlink_partial(tmp_path):
+    src = tmp_path / "remote.bin"
+    src.write_bytes(b"x" * 2048)
+    victim = tmp_path / "victim.bin"
+    victim.write_bytes(b"do-not-touch")
+    dst = tmp_path / "local.bin"
+    part = tmp_path / "local.bin.part"
+    meta = tmp_path / "local.bin.part.json"
+    try:
+        part.symlink_to(victim)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation not permitted on this platform")
+    st = src.stat()
+    meta.write_text(json.dumps({"remote_path": str(src), "size": st.st_size,
+                                "mtime": getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))}))
+    with pytest.raises(TransportError) as ei:
+        LocalTransport().download_to_file(str(src), str(dst))
+    assert "refusing non-regular partial file" in str(ei.value)
+    assert victim.read_bytes() == b"do-not-touch"
+    assert not dst.exists()
 
 
 def test_download_max_bytes_refusal_does_not_create_destination(tmp_path):
