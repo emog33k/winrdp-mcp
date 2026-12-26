@@ -913,6 +913,67 @@ class WinRMTransport(Transport):
         except Exception:  # noqa: BLE001
             pass
 
+    def _receive_command(self, command, args, timeout, *, powershell=False):
+        """Read WinRS frames with a deadline instead of pywinrm's unbounded receive loop."""
+        from contextlib import suppress
+
+        from winrm import Response
+        from winrm.exceptions import WinRMOperationTimeoutError
+
+        from .progress import phase
+
+        protocol = self._session.protocol
+        deadline = time.monotonic() + timeout
+        out, err = bytearray(), bytearray()
+        phase("opening WinRM shell")
+        shell = protocol.open_shell()
+        cmd = None
+        try:
+            phase("submitting WinRM command")
+            cmd = protocol.run_command(shell, command, args)
+            phase("WinRM accepted command, waiting for output")
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TransportError(
+                        f"WinRM timeout after {timeout}s, received {len(out) + len(err)} bytes. "
+                        "Remote work may still be running. Use detach=True and task_status "
+                        "for long PowerShell jobs.")
+                protocol.operation_timeout_sec = max(1, min(15, int(left)))
+                protocol.transport.read_timeout_sec = min(left + 2, protocol.operation_timeout_sec + 10)
+                try:
+                    stdout, stderr, rc, done = protocol.get_command_output_raw(shell, cmd)
+                except WinRMOperationTimeoutError:
+                    phase(f"WinRM replied, waiting for output ({len(out) + len(err)} bytes received)")
+                    continue
+                out.extend(stdout)
+                err.extend(stderr)
+                phase(f"WinRM received {len(out)} stdout bytes, {len(err)} stderr bytes")
+                if done:
+                    result = Response((bytes(out), bytes(err), rc))
+                    if powershell and err:
+                        result.std_err = self._session._clean_error_msg(result.std_err)
+                    return result
+        finally:
+            protocol.operation_timeout_sec = 3
+            protocol.transport.read_timeout_sec = 5
+            if cmd is not None:
+                with suppress(Exception):
+                    protocol.cleanup_command(shell, cmd)
+            with suppress(Exception):
+                protocol.close_shell(shell)
+            self._apply_timeout(timeout)
+
+    def _command(self, command, args, timeout, *, powershell=False):
+        self._apply_timeout(timeout)
+        if hasattr(getattr(self._session, "protocol", None), "get_command_output_raw"):
+            if powershell:
+                command = "powershell -encodedcommand " + ps.encode_command(command)
+            return self._receive_command(command, args, timeout, powershell=powershell)
+        if powershell:
+            return self._session.run_ps(command)
+        return self._session.run_cmd(command, args)
+
     def run_ps(self, script: str, timeout: int = 120,
                idempotent: bool = False) -> ExecResult:
         # NOTE: no thread-based watchdog here. pywinrm's Session (requests.Session + the open
@@ -929,8 +990,8 @@ class WinRMTransport(Transport):
             return self._run_ps_via_file(script, timeout)
         _log.debug("winrm run_ps %s: %s", self.host, script[:120].replace("\n", " "))
         with self._oplock:
-            self._apply_timeout(timeout)
-            r = self._run(lambda: self._session.run_ps(script), idempotent=idempotent)
+            r = self._run(lambda: self._command(script, [], timeout, powershell=True),
+                          idempotent=idempotent)
         return ExecResult(
             stdout=self._decode_output(r.std_out),
             stderr=self._decode_output(r.std_err),
@@ -961,8 +1022,9 @@ class WinRMTransport(Transport):
             try:
                 self._apply_timeout(timeout)
                 # Executing a staged script is not idempotent — don't blind-retry it.
-                r = self._run(lambda: self._session.run_cmd(
-                    "powershell", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", remote]),
+                r = self._run(lambda: self._command(
+                    "powershell", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", remote],
+                    timeout),
                     idempotent=False)
                 return ExecResult(
                     stdout=self._decode_output(r.std_out),
@@ -981,8 +1043,8 @@ class WinRMTransport(Transport):
         # A cmd.exe command line is assumed mutating (shutdown, netsh, schtasks, sc): don't
         # blind-retry it on a mid-flight drop. Callers with a read-only command can opt in.
         with self._oplock:
-            self._apply_timeout(timeout)
-            r = self._run(lambda: self._session.run_cmd("cmd.exe", ["/c", command]), idempotent=idempotent)
+            r = self._run(lambda: self._command("cmd.exe", ["/c", command], timeout),
+                          idempotent=idempotent)
         return ExecResult(
             stdout=self._decode_output(r.std_out),
             stderr=self._decode_output(r.std_err),

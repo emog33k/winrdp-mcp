@@ -25,6 +25,7 @@ CORE = ["hosts", "provisioning", "system", "scripting", "ops", "waiters", "exper
 
 # Optional groups the model can switch on by name. Values are tool-module short names.
 TOOLSETS: dict[str, list[str]] = {
+    "scenarios": ["scenarios"],
     "files": ["files"],
     "admin": ["admin"],
     "network": ["network"],
@@ -39,6 +40,7 @@ TOOLSETS: dict[str, list[str]] = {
 }
 
 DESCRIPTIONS: dict[str, str] = {
+    "scenarios": "Save, preview and run named actions on one or multiple hosts.",
     "files": "Files: list/read/write/edit, copy/move/delete, hash, search, up/download, zip.",
     "admin": "Local admin: users & groups, services, ACLs/ownership, registry, firewall, "
              "Defender, UAC, env vars, startup, failed logons.",
@@ -94,6 +96,7 @@ class ToolsetManager:
         for t in removed:
             try:
                 self._remove(t)
+                getattr(self.mcp, "_winrdp_tool_registry", {}).pop(t, None)
             except Exception:  # noqa: BLE001 — best effort; keep tearing down the rest
                 _log.debug("remove_tool %s failed", t)
         self.active.discard(name)

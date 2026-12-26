@@ -10,7 +10,7 @@
 [![Platform: Windows](https://img.shields.io/badge/Target-Windows%2010%2F11%20%7C%20Server%202016--2025-0078D6.svg)](#)
 [![MCP: FastMCP](https://img.shields.io/badge/MCP-FastMCP-6E56CF.svg)](https://github.com/jlowin/fastmcp)
 
-You give it a host and admin credentials. It makes the box remotely manageable *by itself* — turning on WinRM, opening the Windows firewall, and fixing local-admin token filtering — regardless of the box's starting state or Windows version. Claude then gets **182 tools**: shell, files, registry, services, processes, scheduled tasks, users, firewall, event logs, software, networking, live RDP control, screenshots, GUI automation, real UAC elevation, one-call health/security reports, on-demand tool staging, fast/HTTP/safe/resumable file transfer, behavior monitoring, state baselines, persistent shell sessions, fleet matrix runs, experiment reports with scoped cleanup, a Defender security-lab bundle, a redacted audit log, and output compaction — plus **6 guided workflows** (prompts) and **live host resources**. Linux/macOS hosts are administered over SSH (`run_sh`, `run_script(interpreter="sh")`).
+You give it a host and admin credentials. It makes the box remotely manageable *by itself* — turning on WinRM, opening the Windows firewall, and fixing local-admin token filtering — regardless of the box's starting state or Windows version. Claude then gets **188 tools**: shell, files, registry, services, processes, scheduled tasks, users, firewall, event logs, software, networking, live RDP control, screenshots, GUI automation, real UAC elevation, one-call health/security reports, on-demand tool staging, fast/HTTP/safe/resumable file transfer, behavior monitoring, state baselines, persistent shell sessions, fleet matrix runs, experiment reports with scoped cleanup, a Defender security-lab bundle, a redacted audit log, and output compaction — plus **6 guided workflows** (prompts) and **live host resources**. Linux/macOS hosts are administered over SSH (`run_sh`, `run_script(interpreter="sh")`).
 
 **Nothing is pre-installed on the target.** The controller reaches boxes over WinRM / SSH / SMB from wherever Claude Code runs, and manages one box or a whole fleet from a single server.
 
@@ -18,7 +18,7 @@ You give it a host and admin credentials. It makes the box remotely manageable *
 
 - **Zero-config provisioning.** `provision_host` climbs a ladder — WinRM → SSH → SMB/WMI cold-start → paste-once bootstrap — and makes a fresh, locked-down box manageable with no manual WinRM setup.
 - **Real UAC / elevation, not "please run as admin."** Over WinRM a local admin gets a high-integrity full token and elevated ops run directly; a filtered token falls back to a one-shot `SYSTEM` Scheduled Task. `as_user=True` runs inside the interactive RDP desktop.
-- **182 tools** (181 across 20 modules + a `batch` meta-tool), every one with `readOnlyHint` / `destructiveHint` safety annotations so MCP clients can gate destructive actions automatically. Narrow the surface with a **tool profile** (`WINRDP_PROFILE=admin|rdp|core|dynamic`) or the allow/deny lists, and measure context cost with `winrdp-mcp audit-tokens`.
+- **188 tools** (186 across 21 modules plus `batch` and `operation_status`), every one with `readOnlyHint` / `destructiveHint` safety annotations so MCP clients can gate destructive actions automatically. Narrow the surface with a **tool profile** (`WINRDP_PROFILE=admin|rdp|core|dynamic`) or the allow/deny lists, and measure context cost with `winrdp-mcp audit-tokens`.
 - **Guided workflows & live context.** 6 MCP **prompts** (`provision_and_harden`, `diagnose_box`, `fix_connection`, `security_audit`, `setup_dev_box`, `open_service_locally`) turn a whole operation into one click, and **resources** (`winrdp://hosts`, `winrdp://host/{alias}/info`) hand the model the inventory and a live box summary without spending a tool call.
 - **On-demand code execution.** `run_python` finds or installs Python, pip-installs deps, runs your code, and cleans up — same for Node, PowerShell, cmd, and batch. `stage_tool` pulls Sysinternals (or any URL/local file) onto the box mid-task.
 - **Native GUI automation.** Drive the interactive RDP desktop — keystrokes, mouse, and UI Automation (find/click/read controls by name) — plus live screenshots, with no on-box agent.
@@ -94,7 +94,7 @@ Or register from the CLI:
 claude mcp add winrdp -- winrdp-mcp serve
 ```
 
-Set `WINRDP_VAULT_KEY` to a strong passphrase — it encrypts stored credentials at rest (see [Configuration](#configuration)). Set `WINRDP_PROFILE` to `dynamic`, `admin`, `rdp`, or `core` to expose a focused tool set instead of all 182.
+Set `WINRDP_VAULT_KEY` to a strong passphrase — it encrypts stored credentials at rest (see [Configuration](#configuration)). Set `WINRDP_PROFILE` to `dynamic`, `admin`, `rdp`, or `core` to expose a focused tool set instead of all 188.
 
 ### 3. The 30-second flow
 
@@ -114,7 +114,7 @@ If the box has only RDP open, `provision_host` returns a `bootstrap_oneliner` to
 
 ## Tool groups
 
-**182 tools** (181 across twenty modules plus the `batch` meta-tool). The full catalog — every signature, parameter, default, and safety class — is in **[docs/TOOLS.md](docs/TOOLS.md)**.
+**188 tools** (186 across 21 modules plus `batch` and `operation_status`). The full catalog — every signature, parameter, default, and safety class — is in **[docs/TOOLS.md](docs/TOOLS.md)**.
 
 | Group | Module | # | What it covers |
 |-------|--------|--:|----------------|
@@ -137,9 +137,10 @@ If the box has only RDP open, `provision_host` returns a `bootstrap_oneliner` to
 | **Baselines** | `baseline.py` | 4 | `baseline_save` / `baseline_list` / `baseline_diff` / `baseline_restore` — state snapshots with file backups and diff/restore |
 | **Experiments** | `experiment.py` | 3 | `run_experiment` (one-call execution + evidence report), `cleanup_preview`, `cleanup_apply` — scoped artifact revert |
 | **Matrix** | `matrix.py` | 1 | `run_matrix` — bounded-parallel fleet run with isolated timeouts and per-host report/diff |
+| **Scenarios** | `scenarios.py` | 5 | Save, inspect and run named actions on selected hosts |
 | **Sessions** | `sessions.py` | 4 | `session_open`, `session_run`, `session_close`, `session_list` — persistent PowerShell/POSIX shell state across calls |
 
-Safety classification across all 182: **61 read-only**, **33 destructive**, **88 mutating**. Read-only tools are safe to auto-run; destructive tools carry `destructiveHint=True` so clients gate them behind confirmation.
+Safety classification across all 188: **64 read-only**, **35 destructive**, **89 mutating**. Read-only tools are safe to auto-run; destructive tools carry `destructiveHint=True` so clients gate them behind confirmation.
 
 ### Prompts & resources
 
@@ -163,19 +164,51 @@ Beyond tools, the server exposes MCP **prompts** (user-invoked, one-click operat
 
 | Profile | Tools | Includes |
 |---------|------:|----------|
-| `full` (default) | 182 | everything |
-| `dynamic` | 58 at start | lean core + `list_toolsets`/`enable_toolset`/`disable_toolset`; the model pulls in groups (rdp, gui, network, monitor, baseline, …) on demand |
-| `admin` | 147 | systems administration (no GUI/RDP-desktop, no bare tunnel) |
-| `rdp` | 115 | RDP + desktop/GUI focus |
-| `core` | 105 | the essential subset (hosts, provisioning, system, scripting, files, admin, ops, waiters, experiments, matrix, sessions) |
+| `full` (default) | 188 | everything |
+| `dynamic` | 59 at start | lean core + `list_toolsets`/`enable_toolset`/`disable_toolset`; the model pulls in groups (rdp, gui, network, monitor, baseline, …) on demand |
+| `admin` | 153 | systems administration (no GUI/RDP-desktop, no bare tunnel) |
+| `rdp` | 121 | RDP + desktop/GUI focus |
+| `core` | 111 | the essential subset (hosts, provisioning, system, scripting, files, admin, ops, waiters, experiments, matrix, sessions) |
 
 **`dynamic` is the recommended profile for large/long sessions**: it follows the 2026 MCP
-guidance on tool-list bloat. Only 58 tools load up front; the model calls `enable_toolset("rdp")` (etc.) to grow its tool list exactly when a
+guidance on tool-list bloat. Only 59 tools load up front; the model calls `enable_toolset("rdp")` (etc.) to grow its tool list exactly when a
 task needs it, and `disable_toolset(...)` to shrink it again. Everything is still reachable —
 nothing is removed. `batch(calls=[...])` is also available in every profile to run several
 tool calls in one MCP request.
 
 ---
+
+## Saved actions and progress
+
+In the dynamic profile, first call `enable_toolset("scenarios")`. Enable any other
+toolsets used by your steps before saving or running the scenario.
+
+```python
+scenario_save(name="uptime", script="(Get-CimInstance Win32_OperatingSystem).LastBootUpTime")
+scenario_run(name="uptime", host="web01")
+scenario_save(name="check", calls=[
+    {"tool": "system_info"},
+    {"tool": "run_powershell", "args": {"script": "Get-Date", "timeout": 30}},
+])
+scenario_run(name="check", all_hosts=True, dry_run=True)
+scenario_run(name="check", aliases="web01,web02")
+scenario_run(name="check", tag="dev")
+scenario_run(name="check", all_hosts=True, max_parallel=4)
+```
+
+Omit selectors to run on the active host. Steps run in order on each host independently.
+By default a failed step stops that host. Use `continue_on_error=True` to keep going.
+Each step is a separate call. Put commands that share PowerShell variables in one script.
+Use `scenario_list()`, `scenario_show(name="check")`, `scenario_save(..., overwrite=True)`
+and `scenario_delete(name="check")` to manage definitions. The controller encrypts
+definitions with the vault key. Keep secrets out of commands and arguments.
+
+Clients that request MCP progress receive periodic updates during long calls.
+Use `operation_status()` from the same server process to see active calls, elapsed
+time and per-host scenario steps. WinRM reports received byte counts when available.
+A heartbeat only confirms that the controller is waiting. A silent command may still
+be working. For long-running PowerShell jobs use `detach=True` with `task_status`
+and `task_stop`. A receive timeout alone cannot guarantee remote process termination.
 
 ## Preparing a box
 
@@ -398,7 +431,8 @@ All configuration is via environment variables (set them in the `env` block of y
 | `WINRDP_VAULT_KEY` | Passphrase (or raw Fernet key) that encrypts stored passwords. A passphrase is SHA-256-derived into a key. If unset, a machine-local `vault.key` (owner-only) is generated. **Set it.** |
 | `WINRDP_HOME` | Override the data directory holding `inventory.json` and `vault.key` (default `%APPDATA%\winrdp-mcp`). |
 | `WINRDP_DEBUG` | `1`/`true`/`yes` → verbose DEBUG logging to **stderr** (equivalent to `--debug`). |
-| `WINRDP_PROFILE` | Tool profile to expose: `full` (default, 182), `dynamic` (58 + on-demand toolsets), `admin` (147), `rdp` (115), or `core` (105). |
+| `WINRDP_HEARTBEAT_SECONDS` | Seconds between MCP progress reminders (default 5, 0 disables reminders). |
+| `WINRDP_PROFILE` | Tool profile to expose: `full` (default, 188), `dynamic` (59 + on-demand toolsets), `admin` (153), `rdp` (121), or `core` (111). |
 | `WINRDP_PROXY` | Default operator-side proxy for hosts with empty `proxy`: `auto` (detect env/common local SOCKS5 ports), `direct`, or a URL such as `socks5h://127.0.0.1:7897`. Per-host override: `add_host(proxy=...)`. |
 | `WINRDP_AUDIT_MAX_BYTES` / `WINRDP_AUDIT_BACKUPS` | Rotation size (default 2 MiB) and number of backups (default 3) for `audit.log`. |
 | `WINRDP_DOWNLOAD_CHUNK` | Chunk size in bytes for resumable chunked downloads (default 32768; clamped 1024..262144). |
@@ -461,7 +495,7 @@ Full threat model, credential-vault internals, log redaction, argument-injection
 | **[docs/SECURITY.md](docs/SECURITY.md)** | Threat model, trust boundary, credential handling, transport/MITM, the enable-WinRM script, argument-injection defense, hardening checklist. |
 | **[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)** | Symptom → cause → fix for the failure modes you actually hit (provision failures, proxy/NTLM auth, connection drops, slow elevation, Python/Node install, SSH banner, 5986 certs, output/monitor caps, file transfers, MCP registration). |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Internal map for contributors: transports → PowerShell marshaling → provisioning → elevation → context → vault → tooling → transfer/monitoring/baselines/token auditing → server assembly. |
-| **[docs/TOOLS.md](docs/TOOLS.md)** | The complete reference for all 182 tools — signatures, parameters, defaults, and safety class. |
+| **[docs/TOOLS.md](docs/TOOLS.md)** | The complete reference for all 188 tools — signatures, parameters, defaults, and safety class. |
 
 ---
 

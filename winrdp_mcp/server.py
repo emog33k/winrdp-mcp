@@ -11,7 +11,7 @@ from typing import Any, Optional
 
 from fastmcp import FastMCP
 
-from . import __version__, config, log, prompts, resources, toolsets
+from . import __version__, config, log, progress, prompts, resources, toolsets
 from .context import Context
 from .tools import register_all
 from .vault import Host
@@ -39,6 +39,8 @@ Power features:
   * run_powershell(as_user=True)    run inside the interactive RDP desktop session
   * run_python(code, pip=...)       run a script on the box; runtime auto-installed
   * run_on_hosts(script, tag=...)   fan a command across the fleet in parallel
+  * scenarios (dynamic: enable_toolset("scenarios")): scenario_save(name, script=... or calls=[...]) / scenario_run(name, host=... or all_hosts=True)
+  * operation_status()            inspect ongoing calls and time since last progress
   * stage_tool("psexec" | URL | local-file)   pull helpers onto a box on demand
   * rdp_enable / rdp_sessions / rdp_open       first-class RDP control + connect
   * screenshot()                    capture the live RDP desktop
@@ -66,7 +68,7 @@ READONLY = {
     "list_toolsets", "diagnose_host", "task_status", "defender_events",
     "defender_snapshot", "defender_wait_events",
     "baseline_diff", "baseline_list", "cleanup_preview", "session_list",
-    "audit_log_tail",
+    "audit_log_tail", "operation_status", "scenario_list", "scenario_show",
 }
 
 # Destructive tools: delete data, kill processes, cut access, or reboot. Clients should
@@ -80,7 +82,7 @@ DESTRUCTIVE = {
     "unpersist_service", "task_stop", "defender_exclusion_remove",
     "defender_quarantine_restore", "defender_history_clear",
     "baseline_restore", "defender_exclusions_set", "cleanup_apply", "run_experiment",
-    "session_close", "defender_scan_file",
+    "session_close", "defender_scan_file", "scenario_run", "scenario_delete",
 }
 
 # Idempotent writers: converge the box to a desired state, so re-running with the same
@@ -352,6 +354,12 @@ def _install_confirm_middleware(mcp: FastMCP, destructive: set[str]) -> None:
             if name in destructive and fctx is not None:
                 args = getattr(context.message, "arguments", None) or {}
                 target = args.get("host") or "the active host"
+                if name == "scenario_run":
+                    if args.get("dry_run") is True:
+                        return await call_next(context)
+                    target = ("all hosts" if args.get("all_hosts") else
+                              args.get("aliases") or args.get("tag") or target)
+                    target = f"{target} (scenario {args.get('name')})"
                 try:
                     # response_type=bool: a yes/no confirmation. (FastMCP 4 requires an
                     # explicit response_type; 3.x accepts bool too, so this works on both.)
@@ -509,7 +517,12 @@ def _register_batch_tool(mcp: FastMCP, registry: Optional[dict] = None) -> None:
                 except (TypeError, ValueError):
                     pass
             try:
-                out = fn(**call_args)
+                await progress.milestone(None, idx, len(calls), f"step {idx + 1}/{len(calls)} {name}")
+                if inspect.iscoroutinefunction(fn):
+                    out = fn(**call_args)
+                else:
+                    import asyncio
+                    out = await asyncio.to_thread(fn, **call_args)
                 if inspect.isawaitable(out):
                     out = await out
                 out = _jsonable(out)
@@ -537,6 +550,7 @@ def build_server(*, local: bool = False, seed_host: Host | None = None,
 
     mcp = FastMCP("winrdp-mcp", instructions=INSTRUCTIONS)
     tool_registry = _install_tool_wrapper(mcp)
+    progress.install(mcp)
     _install_audit_middleware(mcp)
     _install_metrics_middleware(mcp)
     _install_compact_middleware(mcp)

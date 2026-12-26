@@ -108,6 +108,9 @@ class Context:
         idempotent: bool = False,
     ) -> ExecResult:
         h = self.resolve(host)
+        from .progress import phase
+
+        phase(f"opening transport for {h.alias}")
         script = ps.wrap_plain(body_or_script) if wrap else body_or_script
         mode = "as_user" if as_user else ("elevated" if elevated else "normal")
         # Validate argument combinations BEFORE opening a transport: an invalid call must
@@ -119,6 +122,7 @@ class Context:
             raise ValueError("session_id only applies with as_user=True (it selects the "
                              "interactive session to run in)")
         t = self.transport_for(host)
+        phase(f"waiting for PowerShell on {h.alias}")
         start = time.time()
         try:
             if as_user:

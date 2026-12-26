@@ -171,6 +171,7 @@ def register(mcp, ctx) -> None:
         elevated: bool = False,
         timeout: int = 120,
         max_parallel: int = 8,
+        mcp_ctx: Context | None = None,
     ) -> dict:
         """Run one PowerShell script across many boxes in parallel and collect results.
 
@@ -190,11 +191,13 @@ def register(mcp, ctx) -> None:
                 return alias, {"error": str(e)}
 
         out: dict[str, dict] = {}
+        progress = Progress(mcp_ctx, len(targets))
         with ThreadPoolExecutor(max_workers=max(1, min(max_parallel, len(targets)))) as ex:
             futs = [ex.submit(_run, a) for a in targets]
             for f in as_completed(futs):
                 alias, res = f.result()
                 out[alias] = res
+                progress.report(len(out), f"{alias} finished ({len(out)}/{len(targets)})")
         return {"hosts": targets, "results": out}
 
     @mcp.tool

@@ -2,10 +2,11 @@
 
 The complete catalog of every tool exposed by the `winrdp-mcp` FastMCP server. Each entry is taken directly from the tool's `@mcp.tool` definition in `winrdp_mcp/tools/*.py`; parameter lists, types, and defaults are the actual Python signatures.
 
-**Every tool accepts an optional `host=` argument** (except the four inventory tools whose target *is* the host: `add_host`, `list_hosts`, `use_host`, `remove_host`). When `host=` is omitted, the tool targets the **active host** (set with `use_host`, or the most recently added host). Pass an alias to hit a specific box. This lets you administer many boxes from one server.
+**Most remote tools accept an optional `host=` argument** (except the four inventory tools whose target *is* the host: `add_host`, `list_hosts`, `use_host`, `remove_host`). When `host=` is omitted, the tool targets the **active host** (set with `use_host`, or the most recently added host). Pass an alias to hit a specific box. This lets you administer many boxes from one server.
 
 ## Contents
 
+- [Saved scenarios and operation status](#saved-scenarios-and-operation-status)
 - [Safety classification](#safety-classification)
 - [Summary](#summary)
 - [Hosts & Fleet](#hosts--fleet) — `winrdp_mcp/tools/hosts.py`
@@ -30,6 +31,22 @@ The complete catalog of every tool exposed by the `winrdp-mcp` FastMCP server. E
 - [Persistent Sessions](#persistent-sessions-sessionspy--4-tools) — `winrdp_mcp/tools/sessions.py`
 - [Batch meta-tool](#batch-meta-tool) — `winrdp_mcp/server.py`
 - [Prompts & resources](#prompts--resources)
+
+## Saved scenarios and operation status
+
+- `scenario_save(name, script="", calls=None, overwrite=False)` stores one script or a list of
+  host-scoped tool steps with `tool` and optional `args`. Select targets when running.
+  Nested scenarios, batch and destructive tools are excluded. Scripts can still change
+  remote state. Review the saved commands before execution.
+- `scenario_list()` lists names. `scenario_show(name)` returns the full definition.
+- `scenario_run(name, host="", aliases="", tag="", all_hosts=False, dry_run=False, max_parallel=4, continue_on_error=False)`
+  executes on the active host by default. Choose at most one selector. Use a comma-separated
+  list for aliases. Preview commands and resolved hosts with `dry_run=True`.
+- `scenario_delete(name)` removes the local definition.
+- `operation_status()` lists active calls in this process, including elapsed seconds,
+  current phase, per-host steps, progress counters and the age of the last report.
+
+See [examples](../README.md#saved-actions-and-progress).
 
 ## Safety classification
 
@@ -68,7 +85,9 @@ Tool visibility can be narrowed at startup: `WINRDP_ENABLED_TOOLS` (CSV allow-li
 | Fleet Matrix | `matrix.py` | 1 | 0 | 0 | 1 |
 | Persistent Sessions | `sessions.py` | 4 | 1 | 1 | 2 |
 | Batch meta-tool | `server.py` | 1 | 0 | 0 | 1 |
-| **Total** | | **182** | **61** | **33** | **88** |
+| Scenarios | `scenarios.py` | 5 | 2 | 2 | 1 |
+| Operation status | `progress.py` | 1 | 1 | 0 | 0 |
+| **Total** | | **188** | **64** | **35** | **89** |
 
 ---
 
