@@ -323,7 +323,7 @@ def _http_upload(ctx, host, t, local_path: str, remote_path: str, data: bytes,
     source = local_path
     gzip_encoded = False
     if compress and data:
-        gz = gzip.compress(data)
+        gz = gzip.compress(data, mtime=0)
         if len(gz) < len(data):
             fd, gz_path = tempfile.mkstemp(prefix="winrdp_http_", suffix=".gz")
             os.close(fd)
@@ -370,7 +370,10 @@ def _http_upload(ctx, host, t, local_path: str, remote_path: str, data: bytes,
         if not isinstance(data_out, dict) or ("error" in data_out and "bytes" not in data_out):
             err = (data_out or {}).get("error") if isinstance(data_out, dict) else data_out
             return {"ok": False, "channel": "http", "remote_path": remote_path,
-                    "error": f"HTTP transfer failed: {err}"}
+                    "error": log.redact(f"HTTP transfer failed: {err}"),
+                    "bind": bind, "http_host": adv, "http_port": srv.port,
+                    "hint": "The box must reach http_host:http_port on the controller. "
+                            "Check routing/NAT and firewall or use channel=chunked."}
         remote_sha = str(data_out.get("sha256") or "").upper()
         if (remote_sha and remote_sha != sha.upper()) or int(data_out.get("bytes") or 0) != len(data):
             return {"ok": False, "channel": "http", "remote_path": remote_path,
@@ -485,13 +488,13 @@ def register(mcp, ctx) -> None:
                     http_port: Optional[int] = None, http_host: Optional[str] = None,
                     allow_firewall: bool = False, cleanup_partial: bool = False,
                     mcp_ctx: Context | None = None) -> dict:
-        """Upload a local file to a box with SHA-256 verification. channel: auto|smb|sftp|local|http|chunked (http = one-shot token-auth controller pull with Range/gzip; http_bind/http_port/http_host/allow_firewall; WINRDP_HTTP_AUTO_MB auto-selects it). max_mb/force set the size guard. resume=True (default) resumes interrupted chunked uploads; resume=False discards leftover temp/state first; cleanup_partial=True removes temp/state on failure. safe_transfer=True encodes (encoding xor|base64|gzip|gzip+xor; key hex), uploads opaque .enc, then atomically decodes+verifies when decode=True; execute/args/cwd/wait/cleanup_decoded run it (elevated/as_user/session_id). Returns bytes, channel, sha256, verified, plus channel/encoding/exec stats."""
+        """Upload a local file to a box with SHA-256 verification. channel: auto|smb|sftp|local|http|chunked (http = one-shot token-auth controller pull with Range/gzip; http_bind/http_port/http_host/allow_firewall; WINRDP_HTTP_AUTO_MB auto-selects it). max_mb/force set the size guard. resume=True (default) resumes interrupted chunked uploads; resume=False cleans chunked state before upload and on failure; cleanup_partial=True removes temp/state on failure. safe_transfer=True encodes (encoding xor|base64|gzip|gzip+xor; key hex), uploads opaque .enc, then atomically decodes+verifies when decode=True; execute/args/cwd/wait/cleanup_decoded run it (elevated/as_user/session_id). Returns bytes, channel, sha256, verified, plus channel/encoding/exec stats."""
         V.enum(channel, {"auto", "smb", "sftp", "local", "http", "chunked"}, "channel")
         if not os.path.isfile(local_path):
             return {"ok": False, "error": f"not a file: {local_path}"}
         total = os.path.getsize(local_path)
         t = ctx.transport_for(host)
-        fast_kind = t.file_channel()
+        fast_kind = None if channel in ("chunked", "http") else t.file_channel()
         if channel in ("smb", "sftp", "local") and fast_kind != channel:
             return {"ok": False, "error": (f"channel '{channel}' is not available for this host "
                                            f"(detected: {fast_kind or 'chunked WinRM fallback'})")}
@@ -554,7 +557,7 @@ def register(mcp, ctx) -> None:
                         else:
                             t.upload(enc_bytes, target, timeout=timeout, progress=up_progress)
                     except Exception:
-                        if cleanup_partial:
+                        if cleanup_partial or not resume:
                             t.discard_upload_state(target, timeout=min(timeout, 60))
                         raise
                     up = {"ok": True, "channel": fast_kind if channel == "auto" else channel}
@@ -645,7 +648,7 @@ def register(mcp, ctx) -> None:
                     progress=lambda done, tot: p.report(
                         done, f"uploaded {done}/{tot} bytes", total=tot))
         except Exception:
-            if cleanup_partial:
+            if cleanup_partial or not resume:
                 try:
                     t.discard_upload_state(remote_path, timeout=min(timeout, 60))
                 except Exception:  # noqa: BLE001
@@ -655,6 +658,7 @@ def register(mcp, ctx) -> None:
         # Read the file back on the box: a one-shot channel can lie (a truncated SMB/SFTP
         # write) and Defender can quarantine the file right after it lands. "ok" must mean
         # the bytes are there.
+        p.report(total, "verifying remote SHA-256")
         remote_sha = _remote_sha256(t, remote_path)
         if remote_sha != sha.upper():
             return {"ok": False, "remote_path": remote_path, "bytes": total,
@@ -806,12 +810,21 @@ def register(mcp, ctx) -> None:
                 "seconds": round(secs, 1), "mbps": round(nbytes / MB / secs, 2)}
 
     @mcp.tool
-    def file_delete(path: str, host: Optional[str] = None, recurse: bool = False) -> dict:
-        """Delete a file or directory on a box."""
+    def file_delete(path: str, host: Optional[str] = None, recurse: bool = False,
+                    missing_ok: bool = False, cleanup_partial: bool = False) -> dict:
+        """Delete a file or directory. cleanup_partial also removes chunked upload remnants."""
+        cleanup = (
+            "foreach($suffix in '.gz.b64','.gz.state','.upload.tmp'){"
+            "[IO.File]::Delete($p+$suffix)};"
+            if cleanup_partial else ""
+        )
         rec = "-Recurse " if recurse else ""
         body = (
-            f"Remove-Item -LiteralPath {ps.ps_string(path)} {rec}-Force;"
-            "$result=@{deleted=$true;path=" + ps.ps_string(path) + "}"
+            f"$p={ps.ps_string(path)};{cleanup}"
+            + ("if(-not(Test-Path -LiteralPath $p)){$result=@{deleted=$false;path=$p}}else{"
+               if missing_ok else "")
+            + f"Remove-Item -LiteralPath $p {rec}-Force -ErrorAction Stop;"
+            "$result=@{deleted=$true;path=$p}" + ("}" if missing_ok else "")
         )
         return ctx.exec_json(body, host=host)
 

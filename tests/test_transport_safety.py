@@ -40,6 +40,8 @@ def test_run_powershell_applies_the_stop_prologue():
     system.register(m, ctx)
     m.fns["run_powershell"]("Write-Output hi")
     assert ctx.kwargs.get("wrap") is True
+    m.fns["run_powershell"]("Get-Date", idempotent=True)
+    assert ctx.kwargs["idempotent"] is True
 
 
 def test_winrm_run_ps_is_not_idempotent_by_default():
@@ -117,3 +119,71 @@ def test_chunked_upload_starts_over_when_the_payload_changes(tmp_path):
     new = os.urandom(64 * 1024)
     _ChunkedLocal().upload(new, remote)
     assert open(remote, "rb").read() == new
+
+
+@needs_windows
+def test_winrs_stdin_resume_and_replace(tmp_path):
+    import subprocess
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    path = tmp_path / "existing.bin"
+    path.write_bytes(b"old")
+    data = os.urandom(320000)
+    protocol = Mock()
+    transport = object.__new__(WinRMTransport)
+    transport._oplock = threading.RLock()
+    transport._session = SimpleNamespace(protocol=protocol)
+    transport.run_ps = LocalTransport().run_ps
+    received = bytearray()
+
+    def feed(shell, cmd, chunk, end):
+        received.extend(chunk)
+        if len(received) > 100000 and not end:
+            raise OSError("drop")
+
+    def finish(shell, cmd):
+        command = protocol.run_command.call_args.args[1]
+        env = dict(os.environ, **protocol.open_shell.call_args.kwargs["env_vars"])
+        result = subprocess.run(command, env=env, input=received, capture_output=True, timeout=15)
+        return result.stdout, result.stderr, result.returncode, True
+
+    protocol.send_command_input.side_effect = feed
+    protocol.get_command_output_raw.side_effect = finish
+    with pytest.raises(OSError, match="drop"):
+        transport.upload_chunked(data, str(path))
+    protocol.cleanup_command.assert_called_once()
+    protocol.close_shell.assert_called_once()
+    assert path.read_bytes() == b"old"
+    partial = tmp_path / "existing.bin.gz.b64"
+    partial.write_bytes(received[:-13])
+    received.clear()
+    protocol.send_command_input.side_effect = lambda sh, cmd, chunk, end: received.extend(chunk)
+    progress = []
+    transport.upload_chunked(data, str(path), progress=lambda n, total: progress.append(n))
+    assert 0 < len(received) < len(data)
+    assert progress[-1] == len(data)
+    assert path.read_bytes() == data
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@needs_windows
+def test_upload_expiry_only_resets_target(tmp_path, monkeypatch):
+    from winrdp_mcp.transports import _prepare_upload_script
+
+    target = tmp_path / "dest"
+    tmp = tmp_path / "dest.gz.b64"
+    state = tmp_path / "dest.gz.state"
+    other = tmp_path / "other.gz.b64"
+    state.write_text("digest")
+    tmp.write_bytes(b"partial")
+    other.write_bytes(b"other")
+    os.utime(tmp, (1000000000, 1000000000))
+    local = LocalTransport()
+    for hours, expected in ((0, 7), (24, 0)):
+        monkeypatch.setenv("WINRDP_UPLOAD_TTL_HOURS", str(hours))
+        script = _prepare_upload_script(str(target), str(tmp), str(state), "digest")
+        result = local.run_ps(script)
+        assert result.rc == 0 and int(result.stdout.strip()) == expected
+    assert not tmp.exists() and other.read_bytes() == b"other"

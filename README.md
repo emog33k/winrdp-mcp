@@ -122,7 +122,7 @@ If the box has only RDP open, `provision_host` returns a `bootstrap_oneliner` to
 | **Provisioning / UAC / Tooling** | `provisioning.py` | 11 | `enable_winrm`, `enable_ssh`, `run_elevated`, `uac_get`/`uac_set`, `stage_tool`, `stage_script`, `list_staged_tools`, `cleanup_staged`, `deploy_ui_agent`, `rdp_bootstrap` |
 | **System** | `system.py` | 8 | `run_powershell`, `run_cmd`, `system_info`, `performance`, `event_log`, `screenshot`, `reboot`, `power_action` |
 | **Scripting** | `scripting.py` | 7 | `run_python`, `run_python_file`, `pip_install`, `run_script` (auto-interpreter, incl. sh/bash on Linux), `run_node`, `run_sh`, `ensure_runtime` |
-| **Files** | `files.py` | 23 | list/read/write/search/upload/download/delete, `write_encoded` (atomic decode+verify+execute), `make_dir`, copy/move, `file_hash`, zip/unzip, ACL, `download_file`/`fetch_url_to_file`, `tail_file`, `edit_file`, `sync_folder` (delta mode), `transfer_between_hosts` — fast SMB/SFTP, HTTP-pull, env-chunked WinRM, resumable verified transfers, safe encoded transfers |
+| **Files** | `files.py` | 23 | list/read/write/search/upload/download/delete, `write_encoded` (atomic decode+verify+execute), `make_dir`, copy/move, `file_hash`, zip/unzip, ACL, `download_file`/`fetch_url_to_file`, `tail_file`, `edit_file`, `sync_folder` (delta mode), `transfer_between_hosts` — fast SMB/SFTP, HTTP-pull, streaming WinRM, resumable verified transfers, safe encoded transfers |
 | **Admin** | `admin.py` | 27 | registry, services (`service_control`/`service_info`/`service_create`/`service_delete`), processes (`list_processes`/`process_details`), scheduled tasks, users/groups, firewall, clipboard, event-log write/clear |
 | **RDP** | `rdp.py` | 12 | `rdp_status`/`rdp_enable`/`rdp_disable`/`rdp_set_port`, sessions, disconnect/logoff, `rdp_connect_to_console` (tscon), `rdp_connection_file`, `rdp_open`, `install_rdp_wrapper`, `rdp_allow_multiple_sessions` |
 | **Software** | `software.py` | 4 | `install_software` (winget/choco/MSI/EXE-url), `uninstall_software`, `list_installed_software`, `ensure_package_manager` |
@@ -258,7 +258,14 @@ sync_folder   local_path="C:\proj"  remote_path="C:\app"  exclude=["node_modules
 
 `file_upload` picks a fast channel automatically (SMB/SFTP/local), or uses a one-shot
 token-authenticated controller HTTP pull (`channel="http"`, Range resume + optional gzip) when
-SMB/SFTP are blocked, or deterministic gzip+resume chunked WinRM with WinRS env-var chunks.
+SMB/SFTP are blocked, or resumable gzip over WinRS stdin. Explicit `channel="chunked"`
+skips SMB/SFTP discovery. The receiver streams decompression into a sibling temporary
+file, checks SHA-256 and replaces the destination atomically. After a disconnect, repeat
+the same upload to resume. Use `resume=False` for a fresh start or `cleanup_partial=True`
+to discard partial data on failure when the host is reachable. To delete the destination
+and its upload remnants together, use `file_delete(path=..., missing_ok=True, cleanup_partial=True)`.
+For direct WinRM reads, `run_powershell(idempotent=True)` permits one reconnect retry.
+Only enable this for scripts that are safe to run twice.
 Every transfer is SHA-256 verified; sizes are guarded before bytes move (`max_mb`/`force`).
 `safe_transfer=True` / `write_encoded` encode bytes (`xor`/`base64`/`gzip`/`gzip+xor`) and
 atomically decode + verify + optionally execute on the box, so Defender RTP never sees the raw
@@ -410,7 +417,9 @@ All configuration is via environment variables (set them in the `env` block of y
 | `WINRDP_PLAIN_TEXT` | `1` makes script runners return stdout as a plain string by default (same as `plain_text=True`), avoiding nested JSON strings. |
 | `WINRDP_CONSOLE_ENCODING` | Default output encoding when auto-detection guesses wrong (e.g. `cp866`/`cp1251`). Per-host override: `add_host(console_encoding=...)`. |
 | `WINRDP_CONSOLE_ENCODING_FALLBACKS` | CSV of extra encodings tried after locale/OEM before the built-in fallbacks (`cp866,cp1251,cp1252`). |
-| `WINRDP_UPLOAD_ENV_CHUNK` | Base64 bytes per WinRS env-var chunk for chunked WinRM uploads (default `12000`, clamped 1024..28000). |
+| `WINRDP_UPLOAD_TTL_HOURS` | Reset stale partial data on the next upload to the same destination (default 24 hours, 0 disables expiry). |
+| `WINRDP_UPLOAD_STDIN_KB` | WinRS stdin block in KiB (default 96, range 16?256). Use 256 only on hosts with a sufficiently large WSMan envelope, such as 500 KiB. |
+| `WINRDP_UPLOAD_ENV_CHUNK` | Base64 bytes per WinRS env-var chunk for older clients (default `12000`, clamped 1024..28000). |
 | `WINRDP_HTTP_TRANSFER_BIND` | Bind address for the controller's one-shot HTTP upload server (default auto = operator interface IP routed to the target; loopback for a local target; `0.0.0.0` only on explicit request). |
 | `WINRDP_HTTP_TRANSFER_PORT` | Fixed port for that HTTP server (default `0` = ephemeral). |
 | `WINRDP_HTTP_AUTO_MB` | File size (MB) above which `file_upload(channel="auto")` with no fast channel automatically tries HTTP first. |

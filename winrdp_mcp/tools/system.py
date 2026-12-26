@@ -56,13 +56,15 @@ def register(mcp, ctx) -> None:
         session_id: Optional[int] = None,
         max_output: int = 0,
         plain_text: Optional[bool] = None,
+        idempotent: bool = False,
     ) -> Any:
-        """Run a PowerShell script on a box (remote; never local unless host uses transport=local). elevated=True runs with a full token (Scheduled Task only when needed; loopback=True forces it); as_user=True runs in the interactive desktop session (session_id optional); detach=True survives disconnect and returns task+logs; kill_on_timeout=True kills the process tree; max_output caps each stream (0=server default 50000 chars, -1=unlimited); plain_text returns stdout as a string. Errors fail with rc=1. Returns {stdout, stderr, rc, truncated, stdout_bytes, stderr_bytes}."""
+        """Run a PowerShell script on a box (remote; never local unless host uses transport=local). elevated=True runs with a full token (Scheduled Task only when needed; loopback=True forces it); as_user=True runs in the interactive desktop session (session_id optional); detach=True survives disconnect and returns task+logs; kill_on_timeout=True kills the process tree; max_output caps each stream (0=server default 50000 chars, -1=unlimited); plain_text returns stdout as a string. idempotent=True allows one reconnect retry for replay-safe direct WinRM scripts. Errors fail with rc=1. Returns {stdout, stderr, rc, truncated, stdout_bytes, stderr_bytes}."""
         if detach:
             return ctx.run_detached(script, host=host)
         r = ctx.exec_ps(script, host=host, elevated=elevated, as_user=as_user,
                         session_id=session_id, loopback=loopback, timeout=timeout,
-                        kill_on_timeout=kill_on_timeout, wrap=True)
+                        kill_on_timeout=kill_on_timeout, wrap=True,
+                        **({"idempotent": True} if idempotent else {}))
         limit = config.resolve_max_output(max_output)
         out, cut_out, out_bytes, out_path = compact.spill_text(
             r.stdout, limit, tool="run_powershell", stream="stdout")

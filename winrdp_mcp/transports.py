@@ -29,6 +29,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -118,6 +119,27 @@ _MAX_INLINE_PS = 2400
 CHANNEL_MBPS = {"local": 150.0, "smb": 20.0, "sftp": 8.0, "chunked": 0.4}
 
 
+def _prepare_upload_script(remote_path: str, tmp: str, state: str, digest: str) -> str:
+    """Reset mismatched or expired state only for this destination and return its offset."""
+    ttl = max(0, min(config.env_int("WINRDP_UPLOAD_TTL_HOURS", 24), 87600))
+    return (
+        "$ErrorActionPreference='Stop';"
+        f"$p={ps.ps_string(remote_path)};$t={ps.ps_string(tmp)};$s={ps.ps_string(state)};"
+        "$d=Split-Path $p -Parent;"
+        "if($d -and -not(Test-Path $d)){New-Item -ItemType Directory -Path $d -Force|Out-Null};"
+        f"$want={ps.ps_string(digest)};$have=$null;"
+        "if(Test-Path -LiteralPath $s){$have=[IO.File]::ReadAllText($s).Trim()};"
+        f"if({ttl} -gt 0 -and [IO.File]::GetLastWriteTimeUtc($t) -lt "
+        f"[DateTime]::UtcNow.AddHours(-{ttl})){{$have=$null}};"
+        "[IO.File]::Delete($p+'.upload.tmp');"
+        "if($have -ne $want){"
+        "[IO.File]::Delete($t);"
+        "Set-Content -LiteralPath $s -Value $want -Encoding ascii;$off=0"
+        "}elseif(Test-Path -LiteralPath $t){$off=(Get-Item -LiteralPath $t).Length}else{$off=0};"
+        "Write-Output $off"
+    )
+
+
 def _finalize_upload_script(remote_path: str, tmp: str, state: str, expected_sha256: str) -> str:
     """PowerShell body: decode base64 temp -> gunzip -> verify original SHA-256 -> atomically
     place the destination. Any failure removes temp/state/partial so a retry starts clean."""
@@ -126,19 +148,18 @@ def _finalize_upload_script(remote_path: str, tmp: str, state: str, expected_sha
         f"$p={ps.ps_string(remote_path)};$t={ps.ps_string(tmp)};$s={ps.ps_string(state)};"
         "$u=$p+'.upload.tmp';"
         "try{"
-        "$c=[Convert]::FromBase64String((Get-Content -LiteralPath $t -Raw));"
-        "$mi=New-Object System.IO.MemoryStream(,$c);"
-        "$gz=New-Object System.IO.Compression.GZipStream($mi,"
-        "[System.IO.Compression.CompressionMode]::Decompress);"
-        "$mo=New-Object System.IO.MemoryStream;$gz.CopyTo($mo);$gz.Dispose();$mi.Dispose();"
-        "$b=$mo.ToArray();$mo.Dispose();"
-        "$sh=[Security.Cryptography.SHA256]::Create();"
-        "$h=[BitConverter]::ToString($sh.ComputeHash($b)).Replace('-','').ToLowerInvariant();"
-        "$sh.Dispose();"
+        "$f=[IO.File]::OpenRead($t);try{"
+        "$x=[Security.Cryptography.FromBase64Transform]::new();"
+        "$cs=[Security.Cryptography.CryptoStream]::new($f,$x,'Read');"
+        "$gz=[IO.Compression.GZipStream]::new($cs,[IO.Compression.CompressionMode]::Decompress);"
+        "$o=[IO.File]::Create($u);try{$gz.CopyTo($o,65536)}finally{$o.Dispose()}"
+        "}finally{if($gz){$gz.Dispose()};if($cs){$cs.Dispose()};"
+        "if($x){$x.Dispose()};$f.Dispose()};"
+        "$h=(Get-FileHash -LiteralPath $u -Algorithm SHA256).Hash;"
         f"if($h -ne {ps.ps_string(expected_sha256)})"
         "{throw ('upload verification failed: SHA-256 mismatch, got '+$h)};"
-        "[IO.File]::WriteAllBytes($u,$b);"
-        "Move-Item -LiteralPath $u -Destination $p -Force;"
+        "if([IO.File]::Exists($p)){[IO.File]::Replace($u,$p,[System.Management.Automation.Language.NullString]::Value)}"
+        "else{[IO.File]::Move($u,$p)};"
         "Remove-Item -LiteralPath $t,$s -Force"
         "}catch{"
         "Remove-Item -LiteralPath $u,$t,$s -Force -ErrorAction SilentlyContinue;throw"
@@ -223,23 +244,6 @@ class Transport:
         must go through :meth:`upload_sensitive`, whose base implementation fails closed.
         ``progress`` (optional ``callable(done_bytes, total_bytes)``) is called as chunks are
         written, so a caller can surface upload percentage on the slow chunked path."""
-        self.run_ps(
-            "$ErrorActionPreference='Stop';"
-            f"$p={ps.ps_string(remote_path)};"
-            "$d=Split-Path $p -Parent;"
-            "if($d -and -not(Test-Path $d)){New-Item -ItemType Directory -Path $d -Force|Out-Null};"
-            "if(Test-Path $p){Remove-Item -LiteralPath $p -Force}",
-            timeout=timeout,
-        ).raise_for_status("prepare upload")
-
-        if not data:  # zero-byte file: create it directly, skip the chunk loop
-            self.run_ps(
-                "$ErrorActionPreference='Stop';"
-                f"[IO.File]::WriteAllBytes({ps.ps_string(remote_path)},([byte[]]@()))",
-                timeout=timeout,
-            ).raise_for_status("write empty file")
-            return
-
         # gzip first: the fallback's cost is round-trips, and its usual payload (a staged .ps1)
         # compresses ~3-5x, so this cuts chunk count proportionally. The box decompresses on
         # finalize. mtime=0 makes the compressed bytes deterministic so the resume digest
@@ -256,19 +260,7 @@ class Transport:
         # compressed bytes); the temp's length is how many base64 chars already landed.
         # AppendAllText is atomic per chunk, so that length is a chunk boundary — a partial
         # tail is truncated defensively. A different payload resets the temp.
-        prep = (
-            "$ErrorActionPreference='Stop';"
-            f"$p={ps.ps_string(remote_path)};$t={ps.ps_string(tmp)};$s={ps.ps_string(state)};"
-            "$d=Split-Path $p -Parent;"
-            "if($d -and -not(Test-Path $d)){New-Item -ItemType Directory -Path $d -Force|Out-Null};"
-            f"$want={ps.ps_string(digest)};$have=$null;"
-            "if(Test-Path -LiteralPath $s){$have=(Get-Content -LiteralPath $s -Raw).Trim()};"
-            "if($have -ne $want){"
-            "Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue;"
-            "Set-Content -LiteralPath $s -Value $want -Encoding ascii;$off=0"
-            "}elseif(Test-Path -LiteralPath $t){$off=(Get-Item -LiteralPath $t).Length}else{$off=0};"
-            "Write-Output $off"
-        )
+        prep = _prepare_upload_script(remote_path, tmp, state, digest)
         r = self.run_ps(prep, timeout=timeout)
         r.raise_for_status("prepare upload")
         try:
@@ -278,7 +270,12 @@ class Transport:
         off -= off % _CHUNK
         if off < 0 or off > n_b64:
             off = 0
-        if off:
+        if not off:
+            self._run_ps_inline(
+                f"[IO.File]::Create({ps.ps_string(tmp)}).Dispose()",
+                timeout=timeout, idempotent=False,
+            ).raise_for_status("reset upload")
+        else:
             self._run_ps_inline(
                 "$ErrorActionPreference='Stop';"
                 f"$f=[IO.File]::Open({ps.ps_string(tmp)},'Open','Write');"
@@ -851,7 +848,7 @@ class WinRMTransport(Transport):
         if code in (400, 500):
             return True
         msg = str(exc)
-        return "Code 400" in msg or "Code 500" in msg or "RemoteDisconnected" in msg
+        return any(token in msg.lower() for token in ("code 400", "code 500", "remotedisconnected", "connection closed"))
 
     def _run(self, fn, *, idempotent: bool = False):
         """Run a pywinrm call, reconnecting + retrying once on a recoverable error.
@@ -1072,19 +1069,91 @@ class WinRMTransport(Transport):
 
     def upload_chunked(self, data: bytes, remote_path: str, timeout: int = 300,
                        progress=None) -> None:
-        """Chunked upload: WinRS env-var chunks when possible, else command-line chunks.
-
-        Both share the same gzip/state temp files, so a mid-upload switch resumes cleanly.
-        """
+        """Use a single WinRS process for the entire transfer on current pywinrm."""
         with self._oplock:
-            if data:
+            protocol = self._session.protocol
+            stream = all(hasattr(protocol, name) for name in
+                         ("send_command_input", "get_command_output_raw"))
+            deadline = time.monotonic() + timeout
+            try:
+                self._upload_chunked_env(data, remote_path, timeout, progress, stream=stream)
+            except Exception as exc:
+                left = int(deadline - time.monotonic())
+                if not stream or left <= 0 or not self._is_recoverable(exc):
+                    raise
+                # Re-read the on-disk offset after reconnect, including unacknowledged writes.
+                self._upload_chunked_env(data, remote_path, left, progress, stream=True)
+
+    def _send_upload(self, tmp, b64, offset, total, remaining, progress, finalize):
+        from winrm.exceptions import WinRMOperationTimeoutError
+
+        def send():
+            protocol = self._session.protocol
+
+            def budget():
+                seconds = min(45, remaining())
+                protocol.operation_timeout_sec = max(1, seconds - 5)
+                protocol.transport.read_timeout_sec = seconds
+
+            budget()
+            shell = protocol.open_shell(env_vars={"WINRDP_UPLOAD_PATH": tmp})
+            cmd = None
+            try:
+                script = (
+                    "$ErrorActionPreference='Stop';"
+                    "$f=[IO.File]::Open($env:WINRDP_UPLOAD_PATH,'OpenOrCreate','Write');"
+                    f"try{{$f.SetLength({offset});$f.Position={offset};"
+                    "[Console]::OpenStandardInput().CopyTo($f,65536)"
+                    "}finally{$f.Dispose()};"
+                    f"if([IO.FileInfo]::new($env:WINRDP_UPLOAD_PATH).Length -ne {len(b64)})"
+                    "{throw 'Incomplete WinRS input'};"
+                )
+                if len(script) + len(finalize) <= _MAX_INLINE_PS:
+                    script += finalize
+                    combined = True
+                else:
+                    combined = False
+                budget()
+                cmd = protocol.run_command(
+                    shell, "powershell.exe -NoProfile -NonInteractive -EncodedCommand "
+                    + ps.encode_command(script), console_mode_stdin=False)
+                # WSMan applies its envelope limit after another layer of base64.
+                size = 1024 * max(16, min(config.env_int("WINRDP_UPLOAD_STDIN_KB", 96), 256))
+                for i in range(offset, len(b64), size):
+                    budget()
+                    chunk = b64[i:i + size].encode("ascii")
+                    end = i + len(chunk)
+                    protocol.send_command_input(shell, cmd, chunk, end=end == len(b64))
+                    if progress:
+                        try:
+                            progress(total * end // len(b64), total)
+                        except Exception:
+                            pass
+                errors = bytearray()
+                while True:
+                    budget()
+                    try:
+                        _, err, rc, done = protocol.get_command_output_raw(shell, cmd)
+                    except WinRMOperationTimeoutError:
+                        continue
+                    errors.extend(err[:max(0, 2048 - len(errors))])
+                    if done:
+                        if rc:
+                            raise TransportError("WinRS upload: " + errors.decode(errors="replace"))
+                        return combined
+            finally:
+                protocol.operation_timeout_sec = 3
+                protocol.transport.read_timeout_sec = 5
                 try:
-                    self._upload_chunked_env(data, remote_path, timeout=timeout, progress=progress)
-                    return
-                except Exception as e:  # noqa: BLE001
-                    _log.debug("winrm %s: env chunked upload failed (%s); base64 command-line fallback",
-                               self.host, e)
-            Transport.upload(self, data, remote_path, timeout=timeout, progress=progress)
+                    if cmd is not None:
+                        protocol.cleanup_command(shell, cmd)
+                finally:
+                    protocol.close_shell(shell)
+
+        try:
+            return self._run(send, idempotent=False)
+        finally:
+            self._apply_timeout(WINRM_OP_TIMEOUT)
 
     def upload_sensitive(self, data: bytes, remote_path: str, timeout: int = 300,
                          progress=None) -> None:
@@ -1147,14 +1216,22 @@ class WinRMTransport(Transport):
         return ExecResult(self._decode_output(out), self._decode_output(err), rc)
 
     def _upload_chunked_env(self, data: bytes, remote_path: str, timeout: int = 300,
-                            progress=None) -> None:
-        """Gzip + base64 chunked upload over WinRS shell env vars (not argv/EncodedCommand).
+                            progress=None, *, stream=False) -> None:
+        """Stream gzip + base64 over WinRS stdin, with env chunks for older clients.
 
         Same on-box temp/state layout as the base :meth:`Transport.upload` (so resume works
         across both paths), but each round-trip carries up to ~9 KB of compressed bytes by
         default (``WINRDP_UPLOAD_ENV_CHUNK`` base64 chars, clamped to the 32 KiB env block)
         instead of 1.6 KB on the PowerShell command line.
         """
+        deadline = time.monotonic() + timeout
+
+        def remaining():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("WinRM upload timed out")
+            return max(1, int(left))
+
         payload = gzip.compress(data, mtime=0)
         digest = hashlib.sha256(payload).hexdigest()
         b64 = base64.b64encode(payload).decode("ascii")
@@ -1163,34 +1240,28 @@ class WinRMTransport(Transport):
         state = remote_path + ".gz.state"
         total = len(data)
         n_b64 = len(b64)
-        prep = (
-            "$ErrorActionPreference='Stop';"
-            f"$p={ps.ps_string(remote_path)};$t={ps.ps_string(tmp)};$s={ps.ps_string(state)};"
-            "$d=Split-Path $p -Parent;"
-            "if($d -and -not(Test-Path $d)){New-Item -ItemType Directory -Path $d -Force|Out-Null};"
-            f"$want={ps.ps_string(digest)};$have=$null;"
-            "if(Test-Path -LiteralPath $s){$have=(Get-Content -LiteralPath $s -Raw).Trim()};"
-            "if($have -ne $want){"
-            "Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue;"
-            "Set-Content -LiteralPath $s -Value $want -Encoding ascii;$off=0"
-            "}elseif(Test-Path -LiteralPath $t){$off=(Get-Item -LiteralPath $t).Length}else{$off=0};"
-            "Write-Output $off"
-        )
-        r = self.run_ps(prep, timeout=timeout)
+        prep = _prepare_upload_script(remote_path, tmp, state, digest)
+        r = self.run_ps(prep, timeout=remaining())
         r.raise_for_status("prepare upload")
         try:
             off = int((r.stdout or "0").strip().splitlines()[-1] or 0)
         except (ValueError, IndexError):
             off = 0
-        off -= off % chunk_size
         if off < 0 or off > n_b64:
             off = 0
-        if off:
+        if stream and off < n_b64:
+            finalize = _finalize_upload_script(remote_path, tmp, state, hashlib.sha256(data).hexdigest())
+            if self._send_upload(tmp, b64, off, total, remaining, progress, finalize):
+                return
+            off = n_b64
+        elif off != n_b64:
+            off -= off % chunk_size
+        if off and off != n_b64:
             self.run_ps(
                 "$ErrorActionPreference='Stop';"
                 f"$f=[IO.File]::Open({ps.ps_string(tmp)},'Open','Write');"
                 f"$f.SetLength({off});$f.Close()",
-                timeout=timeout, idempotent=False,
+                timeout=remaining(), idempotent=False,
             ).raise_for_status("truncate partial chunk")
         for i in range(off, n_b64, chunk_size):
             chunk = b64[i:i + chunk_size]
@@ -1210,7 +1281,7 @@ class WinRMTransport(Transport):
             rr = self._run_ps_with_env(
                 script,
                 {"WINRDP_UPLOAD_PATH": tmp, "WINRDP_UPLOAD_B64": chunk},
-                timeout=timeout,
+                timeout=remaining(),
             )
             rr.raise_for_status("write env chunk")
             if progress is not None:
@@ -1222,7 +1293,7 @@ class WinRMTransport(Transport):
         self.run_ps(
             _finalize_upload_script(remote_path, tmp, state,
                                     hashlib.sha256(data).hexdigest()),
-            timeout=timeout,
+            timeout=remaining(),
         ).raise_for_status("finalize upload")
 
     def _upload_via_env(self, data: bytes, remote_path: str, timeout: int = 300) -> None:

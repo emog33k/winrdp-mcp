@@ -475,7 +475,9 @@ def http_pull_ps_body(
         "if(" + ("$true" if delete_part_on_mismatch else "$false") + "){"
         "Remove-Item -LiteralPath $b.FullName -Force -ErrorAction SilentlyContinue};"
         "throw \"downloaded SHA-256 mismatch: got $__http_sha expected $want\"};",
-        "Move-Item -LiteralPath $b.FullName -Destination $dp -Force;"
+        "if([IO.File]::Exists($dp)){[IO.File]::Replace($b.FullName,$dp,"
+        "[System.Management.Automation.Language.NullString]::Value)}"
+        "else{[IO.File]::Move($b.FullName,$dp)};"
         "$__http_bytes=(Get-Item -LiteralPath $dp).Length;"
         "$__http_status=$sc;$__http_final_url=$finalUrl;"
         "$__http_resumed=($off -gt 0);$__http_downloaded_bytes=$dl;"

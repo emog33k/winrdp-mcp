@@ -570,5 +570,17 @@ def test_env_chunked_upload_writes_base64_text_not_raw_bytes():
     assert not any("WriteAllBytes" in s or "FromBase64String" in s for s, _ in env_calls)
     joined = "".join(e["WINRDP_UPLOAD_B64"] for _, e in env_calls)
     assert base64.b64decode(joined) == gzip.compress(data, mtime=0)
-    assert any("FromBase64String((Get-Content" in s for s in ps_calls)
+    assert any("FromBase64Transform" in s for s in ps_calls)
     assert all(s.startswith("$ErrorActionPreference='Stop';") for s in ps_calls)
+
+
+@needs_windows
+def test_file_delete_cleans_partial_and_accepts_missing(local_tools, tmp_path):
+    fns, _ = local_tools
+    dest = tmp_path / "old.bin"
+    for suffix in ("", ".gz.b64", ".gz.state", ".upload.tmp"):
+        (tmp_path / (dest.name + suffix)).write_bytes(b"old")
+    delete = fns["file_delete"]
+    assert delete(str(dest), host="_nf_local", cleanup_partial=True)["deleted"]
+    assert not list(tmp_path.glob("old.bin*"))
+    assert not delete(str(dest), host="_nf_local", missing_ok=True)["deleted"]

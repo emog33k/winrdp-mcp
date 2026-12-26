@@ -105,6 +105,7 @@ class Context:
         timeout: int = 120,
         progress=None,
         kill_on_timeout: bool = False,
+        idempotent: bool = False,
     ) -> ExecResult:
         h = self.resolve(host)
         script = ps.wrap_plain(body_or_script) if wrap else body_or_script
@@ -136,6 +137,8 @@ class Context:
             # directly (over WinRM this is the fast, common case).
             if kill_on_timeout:
                 return self._run_killable(h, t, script, timeout)
+            if idempotent:
+                return t.run_ps(script, timeout=timeout, idempotent=True)
             return t.run_ps(script, timeout=timeout)
         except Exception as e:
             _log.warning("exec failed on %s [%s] after %.1fs", h.alias, mode, time.time() - start)
