@@ -275,7 +275,7 @@ def _install_compact_middleware(mcp: FastMCP) -> None:
         return
     try:
         from fastmcp.server.middleware import Middleware
-        from fastmcp.tools.tool import ToolResult
+        from fastmcp.tools import ToolResult
         from mcp.types import TextContent
     except Exception:  # pragma: no cover
         _log.warning("compact-output middleware unavailable: this FastMCP lacks middleware")

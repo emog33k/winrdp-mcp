@@ -207,7 +207,11 @@ def test_open_transport_keeps_explicit_auth(monkeypatch):
     assert {a["auth"] for a in _FakeWinRMTransport.attempts} == {"ntlm"}
 
 
-def test_transport_reset_invalidates_cached_transport():
+def test_transport_reset_invalidates_cached_transport(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("WINRDP_HOME", str(tmp_path))
+    monkeypatch.setattr("winrdp_mcp.context.open_transport", lambda host: Mock())
     ctx = Context()
     m = _FakeMCP()
     hosts.register(m, ctx)
@@ -217,6 +221,7 @@ def test_transport_reset_invalidates_cached_transport():
         assert ctx.transport_for("_rst_host") is t
         r = m.fns["transport_reset"](host="_rst_host")
         assert r["reset"] == ["_rst_host"]
+        t.close.assert_called_once_with()
         assert ctx.transport_for("_rst_host") is not t
     finally:
         ctx.vault.remove("_rst_host")
